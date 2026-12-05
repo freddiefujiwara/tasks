@@ -496,7 +496,7 @@ for (const page of pages) {
     await byId['list-button'].fire('click');
     assert.equal(byId['lists-panel'].hidden, false);
     const items = byId['lists-panel'].findAll(el => el.classList.contains('list-item'));
-    assert.equal(items.length, 2);
+    assert.equal(items.length, 3);
     await items[1].fire('click');
     await tick();
     const listCalls = seen.filter(b => b.action === 'list');
@@ -1151,5 +1151,106 @@ for (const page of pages) {
     assert.equal(byId['completed-panel'].hidden, false);
     assert.equal(seen.filter(body => body.action === 'reopen').length, 1);
     assert.ok(byId['tasks'].children.some(el => el.textContent.includes(finished.title)));
+  });
+}
+
+for (const page of pages) {
+  const storage = { [page.sessionKey]: storedSession('list-create-session') };
+  const root = page.base + 'My%20Tasks';
+  const newListUrl = root + '/-/new-list';
+  const chooseCreate = async ({ byId }) => {
+    await byId['list-button'].fire('click');
+    await byId['lists-panel'].find(el => el.classList.contains('list-new-action')).fire('click');
+  };
+
+  test(`${page.name}: create a list from the picker, then open the returned list directly`, async () => {
+    const seen = [];
+    const title = '仕事 / QA';
+    const created = { id: 'list-new', title };
+    let hasCreated = false;
+    const env = loadPage(page, { pathname: root, storage, fetchHandler: defaultHandler(body => {
+      seen.push(body);
+      if (body.action === 'create_list') {
+        hasCreated = true;
+        return apiOk({ ok: true, list: created });
+      }
+      return apiOk({ ok: true, listId: '@default', lists: hasCreated ? [...sampleLists, created] : sampleLists, tasks: [] });
+    }) });
+    await tick();
+    await chooseCreate(env);
+    assert.equal(env.location.pathname, newListUrl);
+    assert.equal(env.byId['list-create'].hidden, false);
+    assert.equal(env.byId['app'].hidden, true);
+    assert.equal(env.byId['list-create-submit'].disabled, true);
+    env.byId['list-create-name'].value = '  ' + title + '  ';
+    await env.byId['list-create-name'].fire('input');
+    assert.equal(env.byId['list-create-submit'].disabled, false);
+    await env.byId['list-create-form'].fire('submit');
+    assert.deepEqual(seen.filter(b => b.action === 'create_list'), [{ token: 'list-create-session', action: 'create_list', title }]);
+    assert.equal(seen.at(-1).listId, created.id);
+    assert.equal(env.location.pathname, page.base + encodeURIComponent(title));
+    assert.equal(env.byId['list-title'].textContent, title);
+    assert.equal(env.byId['list-create'].hidden, true);
+    assert.equal(env.byId['empty'].hidden, false);
+  });
+
+  test(`${page.name}: direct create URL and cancel return to the originating list without a write`, async () => {
+    const seen = [];
+    const parent = page.base + encodeURIComponent('買い物');
+    const env = loadPage(page, { pathname: parent + '/-/new-list', storage, fetchHandler: defaultHandler(body => {
+      seen.push(body);
+      return apiOk({ ok: true, listId: body.listId, lists: sampleLists, tasks: [] });
+    }) });
+    await tick();
+    assert.equal(env.byId['list-create'].hidden, false);
+    await env.byId['list-create-back'].fire('click');
+    assert.equal(env.location.pathname, parent);
+    assert.equal(env.byId['list-title'].textContent, '買い物');
+    assert.equal(seen.some(body => body.action === 'create_list'), false);
+  });
+
+  test(`${page.name}: duplicate titles open the exact new list by ID and ignore repeated submits`, async () => {
+    const seen = [];
+    let resolveCreate;
+    const pending = new Promise(resolve => { resolveCreate = resolve; });
+    const created = { id: 'duplicate-new', title: 'My Tasks' };
+    let createdNow = false;
+    const env = loadPage(page, { pathname: newListUrl, storage, fetchHandler: defaultHandler(body => {
+      seen.push(body);
+      if (body.action === 'create_list') return pending;
+      return apiOk({ ok: true, listId: body.listId, lists: createdNow ? [...sampleLists, created] : sampleLists, tasks: [] });
+    }) });
+    await tick();
+    env.byId['list-create-name'].value = created.title;
+    const first = env.byId['list-create-form'].fire('submit');
+    assert.equal(env.byId['list-create-submit'].disabled, true);
+    await env.byId['list-create-form'].fire('submit');
+    assert.equal(seen.filter(body => body.action === 'create_list').length, 1);
+    createdNow = true;
+    resolveCreate(apiOk({ ok: true, list: created }));
+    await first;
+    assert.equal(env.location.pathname, page.base + 'l/' + created.id);
+    assert.equal(seen.at(-1).listId, created.id);
+  });
+
+  test(`${page.name}: blank/long drafts do not write; an uncertain request keeps the name for review`, async () => {
+    const seen = [];
+    const env = loadPage(page, { pathname: newListUrl, storage, fetchHandler: defaultHandler(body => {
+      seen.push(body);
+      if (body.action === 'create_list') return apiOk({ ok: false, error: 'temporary' });
+      return apiOk({ ok: true, listId: body.listId, lists: sampleLists, tasks: [] });
+    }) });
+    await tick();
+    for (const bad of ['　 ', 'a'.repeat(1025)]) {
+      env.byId['list-create-name'].value = bad;
+      await env.byId['list-create-form'].fire('submit');
+    }
+    assert.equal(seen.filter(body => body.action === 'create_list').length, 0);
+    env.byId['list-create-name'].value = '保存したい名前';
+    await env.byId['list-create-form'].fire('submit');
+    assert.equal(env.byId['list-create-name'].value, '保存したい名前');
+    assert.equal(env.location.pathname, newListUrl);
+    assert.match(env.byId['list-create-status'].textContent, /リスト一覧を確認/);
+    assert.equal(env.byId['list-create-submit'].disabled, false);
   });
 }

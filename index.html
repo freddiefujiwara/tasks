@@ -164,6 +164,17 @@
       padding: 12px 16px calc(12px + env(safe-area-inset-bottom));
       background: linear-gradient(transparent, var(--bg) 40%);
     }
+    .list-new-action { border-top: 1px solid var(--border); color: var(--link); }
+    #list-create-form { display: grid; gap: 16px; padding: 12px 16px; }
+    #list-create-name {
+      width: 100%; background: var(--surface); color: var(--text); border: 1px solid var(--border);
+      border-radius: 8px; padding: 12px; font: inherit;
+    }
+    #list-create-submit { justify-self: end; border: 0; border-radius: 999px; background: var(--accent);
+      color: #fff; padding: 9px 18px; font: inherit; cursor: pointer; }
+    #list-create-submit:disabled { opacity: .55; cursor: default; }
+    #list-create-status { color: var(--muted); }
+    #list-create-status.error { color: var(--error); }
     #completed-section { margin-top: 14px; border-top: 1px solid var(--border); }
     #completed-toggle, #completed-more {
       width: 100%; text-align: left; padding: 12px 16px; color: var(--muted);
@@ -305,6 +316,19 @@
     </section>
   </section>
 
+  <section id="list-create" class="view" hidden>
+    <div class="detail-bar">
+      <button id="list-create-back" class="icon-button" type="button" aria-label="戻る">←</button>
+    </div>
+    <h2 class="share-title">新しいリストを作成</h2>
+    <form id="list-create-form">
+      <label for="list-create-name">リスト名</label>
+      <input id="list-create-name" type="text" placeholder="リスト名" maxlength="1024" autocomplete="off" required>
+      <p id="list-create-status" role="status"></p>
+      <button id="list-create-submit" type="submit" disabled>完了</button>
+    </form>
+  </section>
+
   <section id="share" class="view" hidden>
     <div class="detail-bar">
       <button id="share-close" class="icon-button" type="button" aria-label="戻る">←</button>
@@ -400,7 +424,10 @@
         shareStatus = $('share-status'),
         completedToggle = $('completed-toggle'), completedLabel = $('completed-label'),
         completedPanel = $('completed-panel'), completedStatus = $('completed-status'),
-        completedUl = $('completed-tasks'), completedMore = $('completed-more');
+        completedUl = $('completed-tasks'), completedMore = $('completed-more'),
+        listCreate = $('list-create'), listCreateName = $('list-create-name'),
+        listCreateSubmit = $('list-create-submit'), listCreateBack = $('list-create-back'),
+        listCreateStatus = $('list-create-status');
 
       // Theme: stored preference wins, otherwise dark (same as /asset).
       const storedTheme = localStorage.getItem(themeKey);
@@ -476,6 +503,7 @@
       let completedTasks = [];
       let completedNext = '';
       let completedBusy = false;
+      let listCreatePending = false;
 
       function showStatus(text, isError) {
         status.textContent = text || '';
@@ -534,6 +562,7 @@
           if (tail.length === 1) return { ...route, taskId: tail[0], view: 'detail' };
           if (tail[0] !== '-') return null;
           if (tail[1] === 'new' && tail.length === 2) return { ...route, view: 'new' };
+          if (tail[1] === 'new-list' && tail.length === 2) return { ...route, view: 'new-list' };
           if (tail[1] === 'completed' && tail.length === 2) return { ...route, view: 'completed' };
           if (tail[1] === 'share' && tail.length <= 3) return { ...route, taskId: tail[2] || '', view: 'share' };
         } catch { /* Invalid percent escapes are not a list name. */ }
@@ -547,7 +576,8 @@
           !reservedListNames.has(title.toLowerCase()) && lists.filter(list => list.title === title).length === 1;
         const base = useName ? appBase + encodeURIComponent(title)
           : route.listId === '@default' && route.view === 'list' ? appBase : appBase + 'l/' + encodeURIComponent(route.listId);
-        const tail = route.view === 'completed' ? '-/completed' : route.view === 'new' ? '-/new' : route.view === 'share'
+        const tail = route.view === 'new-list' ? '-/new-list'
+          : route.view === 'completed' ? '-/completed' : route.view === 'new' ? '-/new' : route.view === 'share'
           ? '-/share' + (route.taskId ? '/' + encodeURIComponent(route.taskId) : '')
           : route.taskId ? encodeURIComponent(route.taskId) : '';
         return tail ? base.replace(/\/$/, '') + '/' + tail : base;
@@ -594,6 +624,12 @@
           });
           listsPanel.appendChild(item);
         }
+        const create = document.createElement('button');
+        create.type = 'button';
+        create.className = 'list-item list-new-action';
+        create.textContent = '＋ 新しいリストを作成';
+        create.addEventListener('click', () => navigate({ ...listRoute(), view: 'new-list' }));
+        listsPanel.appendChild(create);
       }
       listButton.addEventListener('click', () => {
         listsPanel.hidden = !listsPanel.hidden;
@@ -988,6 +1024,57 @@
         : navigate(completedRoute()));
       completedMore.addEventListener('click', () => loadCompleted(true));
 
+      function showListCreateStatus(text, isError = false) {
+        listCreateStatus.textContent = text;
+        listCreateStatus.classList.toggle('error', isError);
+      }
+
+      function syncListCreateForm() {
+        const title = listCreateName.value.trim();
+        listCreateSubmit.disabled = listCreatePending || !title || title.length > 1024;
+        listCreateBack.disabled = listCreatePending;
+      }
+
+      listCreateName.addEventListener('input', syncListCreateForm);
+      listCreateBack.addEventListener('click', () => {
+        if (!listCreatePending) return navigate(listRoute(), true);
+      });
+      $('list-create-form').addEventListener('submit', async (event) => {
+        event.preventDefault();
+        if (activeRoute?.view !== 'new-list' || listCreatePending) return;
+        const title = listCreateName.value.trim();
+        if (!title || title.length > 1024) {
+          showListCreateStatus('リスト名を入力してください。', true);
+          return;
+        }
+        const session = sessionToken;
+        const from = activeRoute;
+        listCreatePending = true;
+        syncListCreateForm();
+        showListCreateStatus('作成中…');
+        try {
+          const result = await api('create_list', { title });
+          if (sessionToken !== session) return;
+          const list = result.list;
+          if (!list?.id || typeof list.title !== 'string') throw new Error('missing list');
+          lists = [...lists.filter(item => item.id !== list.id), list];
+          if (activeRoute !== from) return;
+          const destination = listRoute(list.id);
+          canonicalize(destination, true);
+          showToast('リストを作成しました');
+          return loadTasks(destination);
+        } catch (err) {
+          if (sessionToken !== session) return;
+          if (err.unauthorized) return backToSignIn('セッションが無効です。再度サインインしてください。');
+          if (activeRoute === from) {
+            showListCreateStatus('作成を確認できませんでした。再試行する前にリスト一覧を確認してください。', true);
+          }
+        } finally {
+          listCreatePending = false;
+          syncListCreateForm();
+        }
+      });
+
       function renderRoute(route, task = null) {
         if (route.view !== 'share' || !activeRoute || routePath(route) !== routePath(activeRoute)) {
           shareUrl.value = '';
@@ -999,9 +1086,17 @@
         listsPanel.hidden = true;
         editor.hidden = route.view !== 'new';
         sharePanel.hidden = route.view !== 'share';
-        app.hidden = route.view === 'share';
-        addBar.hidden = route.view === 'share' || route.view === 'new';
+        listCreate.hidden = route.view !== 'new-list';
+        app.hidden = route.view === 'share' || route.view === 'new-list';
+        addBar.hidden = app.hidden || route.view === 'new';
         if (route.view === 'new') editorTitle.focus();
+        if (route.view === 'new-list') {
+          syncListCreateForm();
+          listCreateName.focus();
+        } else {
+          listCreateName.value = '';
+          showListCreateStatus('');
+        }
         if (route.view === 'detail' && task) openDetail(task);
         hideCompleted();
         if (route.view === 'completed') {
@@ -1098,6 +1193,7 @@
           app.hidden = false;
           detail.hidden = true;
           sharePanel.hidden = true;
+          listCreate.hidden = true;
           editor.hidden = true;
           detailTask = null;
           detailOriginal = null;
@@ -1138,6 +1234,7 @@
         addBar.hidden = true;
         editor.hidden = true;
         detail.hidden = true;
+        listCreate.hidden = true;
         clearPendingDelete();
         clearShare();
         detailTask = null;
