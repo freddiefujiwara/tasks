@@ -5,16 +5,15 @@
   <title>タスク｜藤原史和</title>
   <link rel="icon" type="image/svg+xml" href="/tasks/favicon.svg">
   <script>
-    // spa-github-pages style bounce: /tasks/<rest> -> /tasks/?/<rest>
-    // (the staging path keeps its extra segment).
+    // GitHub Pages serves this document for deep URLs. Bounce only task
+    // screens to their own entry page, preserving query and fragment.
     (() => {
-      const segments = location.pathname.split('/').filter(Boolean);
-      const isStaging = segments[1] === 'staging';
-      const keep = isStaging ? 2 : 1;
-      const base = '/' + segments.slice(0, keep).join('/') + '/';
-      const rest = segments.slice(keep).join('/');
-      const query = location.search ? '&' + location.search.slice(1).replace(/&/g, '~and~') : '';
-      location.replace(base + '?/' + rest.replace(/&/g, '~and~') + query + location.hash);
+      const { pathname, search, hash } = location;
+      if (!pathname.startsWith('/tasks/')) return;
+      const base = pathname.startsWith('/tasks/staging/') ? '/tasks/staging/' : '/tasks/';
+      if (!pathname.slice(base.length)) return;
+      if (pathname === '/tasks/staging') return;
+      location.replace(base + '?_task_route=' + encodeURIComponent(pathname + search) + hash);
     })();
   </script>
 </head>
