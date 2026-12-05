@@ -1421,3 +1421,26 @@ for (const page of pages) {
     assert.equal(byId['detail-move-form'].hidden, true);
   });
 }
+
+for (const page of pages) {
+  test(`${page.name}: a completed child remains visible until its parent arrives on a later page`, async () => {
+    const child = { id: 'child', title: 'Child', status: 'completed', parent: 'parent', position: '02' };
+    const parent = { id: 'parent', title: 'Parent', status: 'completed', position: '01' };
+    const { byId } = loadPage(page, {
+      pathname: page.base + 'My%20Tasks/-/completed',
+      storage: { [page.sessionKey]: storedSession('sess-1') },
+      fetchHandler: defaultHandler(body => {
+        if (body.action !== 'completed') return apiOk({ ok: true, lists: sampleLists, tasks: [] });
+        return apiOk(body.pageToken ? { ok: true, tasks: [parent] }
+          : { ok: true, tasks: [child], nextPageToken: 'later' });
+      }),
+    });
+    await tick();
+    const rows = byId['completed-tasks'];
+    assert.equal(rows.children.length, 1);
+    assert.equal(rows.children[0].classList.contains('subtask'), false);
+    await byId['completed-more'].fire('click');
+    assert.deepEqual(rows.children.map(r => r.find(e => e.className === 'task-title').textContent), ['Parent', 'Child']);
+    assert.equal(rows.children[1].classList.contains('subtask'), true);
+  });
+}
