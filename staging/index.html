@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="referrer" content="no-referrer">
   <meta name="theme-color" content="#3b6ea5">
   <title>タスク ステージング｜藤原史和</title>
   <link rel="icon" type="image/svg+xml" href="/tasks/staging/favicon.svg">
@@ -130,7 +131,7 @@
     .task.completing .check { background: var(--accent); border-color: var(--accent); }
     .task.completing .task-title { color: var(--muted); text-decoration: line-through; }
     .task.removing { opacity: .35; }
-    .task-main { flex: 1; min-width: 0; }
+    .task-main { color: inherit; text-decoration: none; flex: 1; min-width: 0; }
     .task-title { font-size: 16px; overflow-wrap: anywhere; }
     .task-notes {
       color: var(--muted); font-size: 13px; margin-top: 2px;
@@ -287,7 +288,7 @@
       <button id="share-close" class="icon-button" type="button" aria-label="戻る">←</button>
     </div>
     <h2 class="share-title">共有リンク</h2>
-    <p class="share-note">このリンクを開くと、Googleでログインしなくてもこの画面に入れます。有効期限は発行から1か月です。再発行すると、前のリンクは使えなくなります。</p>
+    <p class="share-note">このリンクを開くと、Googleログインなしで共有元のリストやタスクが開きます。リンクを持つ人はすべてのリストを閲覧・編集できます。有効期限は発行から1か月で、再発行すると以前のリンクは無効になります。</p>
     <label class="share-label">リンク <input id="share-url" readonly></label>
     <p id="share-status" role="status"></p>
     <div class="share-actions">
@@ -299,6 +300,7 @@
     <div class="detail-bar">
       <button id="detail-back" class="icon-button" type="button" aria-label="戻る">←</button>
       <span class="spacer"></span>
+      <button id="detail-share" type="button" class="icon-button">共有リンク</button>
       <button id="detail-del" class="icon-button" type="button" aria-label="削除">×</button>
     </div>
     <div class="detail-title-row">
@@ -344,7 +346,14 @@
       const sessionKey = 'tasks:session:v1:staging';
       const themeKey = 'tasks:theme:v1';
       const appBuild = '__BUILD_SHA__';
-      // Restore a bounced deep link (see 404.html): ?/l/<id> -> l/<id>.
+      // Restore a bounced deep link from GitHub Pages, including old ?/ links.
+      const bounced = new URLSearchParams(location.search).get('_task_route');
+      if (bounced && bounced.startsWith(appBase) && !bounced.includes('#')) {
+        const target = new URL(bounced, location.origin);
+        if (target.origin === location.origin && target.pathname.startsWith(appBase)) {
+          history.replaceState(null, '', target.pathname + target.search + location.hash);
+        }
+      }
       if (location.search.startsWith('?/')) {
         const decoded = location.search.slice(2).split('&')
           .map(part => part.replace(/~and~/g, '&')).join('?');
@@ -386,7 +395,7 @@
         if (now - updateCheckedAt < 5 * 60 * 1000) return;
         updateCheckedAt = now;
         try {
-          const res = await fetch(location.pathname, { cache: 'no-store' });
+          const res = await fetch(appBase, { cache: 'no-store' });
           if (!res.ok) return;
           const text = await res.text();
           const match = text.match(/const appBuild = '([0-9a-f]{40})'/);
@@ -424,12 +433,8 @@
       // the other apps' temporary share links) signs in without
       // Google. The token lives in the fragment, so it is never sent
       // to a server as part of a page request.
-      const shareToken = (() => {
-        try {
-          const match = /^#share=([0-9a-f]{64})$/.exec(location.hash || '');
-          return match ? match[1] : null;
-        } catch { return null; }
-      })();
+      const readShareToken = () => /^#share=([0-9a-f]{64})$/.exec(location.hash || '')?.[1] || '';
+      let testingShare = false;
 
       function formatDate(iso) {
         const date = new Date(iso);
@@ -438,6 +443,9 @@
 
       let lists = [];
       let currentListId = '@default';
+      let defaultListId = '';
+      let visibleTasks = [];
+      let activeRoute = null;
       let loadSeq = 0;
 
       function showStatus(text, isError) {
@@ -472,16 +480,69 @@
         return data;
       }
 
-      function routeListId() {
-        const rest = location.pathname.startsWith(appBase)
-          ? location.pathname.slice(appBase.length) : '';
-        const parts = rest.split('/').filter(Boolean).map(decodeURIComponent);
-        return parts[0] === 'l' && parts[1] ? parts[1] : '@default';
+      const listRoute = (listId = currentListId) => ({
+        listId: listId === defaultListId ? '@default' : listId, taskId: '', view: 'list',
+      });
+      const reservedListNames = new Set([
+        'staging', '-', 'index.html', '404.html', 'manifest.webmanifest',
+        'favicon.svg', 'icon-180.png', 'icon-192.png', 'icon-512.png', 'icon-maskable-512.png', 'l',
+      ]);
+
+      function readRoute(path = location.pathname) {
+        if (path === appBase.slice(0, -1)) path += '/';
+        if (!path.startsWith(appBase)) return null;
+        const rest = path.slice(appBase.length).replace(/\/$/, '');
+        if (!rest) return listRoute('@default');
+        try {
+          const parts = rest.split('/').map(decodeURIComponent);
+          if (parts.some(part => !part || part === '.' || part === '..')) return null;
+          const byId = parts[0] === 'l';
+          const key = parts[byId ? 1 : 0];
+          if (!key) return null;
+          const tail = parts.slice(byId ? 2 : 1);
+          const route = { listId: byId ? key : '', listName: byId ? '' : key, taskId: '', view: 'list' };
+          if (!tail.length) return route;
+          if (tail.length === 1) return { ...route, taskId: tail[0], view: 'detail' };
+          if (tail[0] !== '-') return null;
+          if (tail[1] === 'new' && tail.length === 2) return { ...route, view: 'new' };
+          if (tail[1] === 'share' && tail.length <= 3) return { ...route, taskId: tail[2] || '', view: 'share' };
+        } catch { /* Invalid percent escapes are not a list name. */ }
+        return null;
       }
-      function setRoute(listId) {
-        const path = listId === '@default'
-          ? appBase : appBase + 'l/' + encodeURIComponent(listId);
-        if (location.pathname !== path) history.pushState({}, '', path);
+
+      function routePath(route) {
+        const id = route.listId === '@default' ? defaultListId : route.listId;
+        const title = lists.find(list => list.id === id)?.title || '';
+        const useName = title && title !== '.' && title !== '..' &&
+          !reservedListNames.has(title.toLowerCase()) && lists.filter(list => list.title === title).length === 1;
+        const base = useName ? appBase + encodeURIComponent(title)
+          : route.listId === '@default' && route.view === 'list' ? appBase : appBase + 'l/' + encodeURIComponent(route.listId);
+        const tail = route.view === 'new' ? '-/new' : route.view === 'share'
+          ? '-/share' + (route.taskId ? '/' + encodeURIComponent(route.taskId) : '')
+          : route.taskId ? encodeURIComponent(route.taskId) : '';
+        return tail ? base.replace(/\/$/, '') + '/' + tail : base;
+      }
+
+      function canonicalize(route, replace) {
+        const path = routePath(route);
+        if (location.pathname !== path) {
+          history[replace ? 'replaceState' : 'pushState'](replace ? history.state : { tasksFrom: location.pathname }, '', path);
+        }
+      }
+
+      async function navigate(route, closing = false) {
+        if (!sessionToken || !await saveDetailEdits()) return;
+        if (closing && history.state?.tasksFrom === routePath(route) && typeof history.back === 'function') {
+          history.back();
+          return;
+        }
+        canonicalize(route, closing);
+        return loadTasks(route, { reuse: true });
+      }
+
+      function parentRoute(route) {
+        return route.view === 'share' && route.taskId
+          ? { ...route, view: 'detail' } : listRoute(route.listId);
       }
 
       function renderLists() {
@@ -489,15 +550,11 @@
         for (const list of lists) {
           const item = document.createElement('button');
           item.type = 'button';
-          item.className = 'list-item' + (list.id === currentListId ? ' current' : '');
+          item.className = 'list-item' + (listRoute(list.id).listId === currentListId ? ' current' : '');
           item.textContent = list.title;
           item.addEventListener('click', () => {
             listsPanel.hidden = true;
-            if (list.id !== currentListId) {
-              currentListId = list.id;
-              setRoute(list.id);
-              loadTasks();
-            }
+            if (listRoute(list.id).listId !== currentListId) return navigate(listRoute(list.id));
           });
           listsPanel.appendChild(item);
         }
@@ -563,8 +620,10 @@
         check.type = 'button';
         check.className = 'check';
         check.setAttribute('aria-label', '完了にする');
-        const main = document.createElement('div');
+        const main = document.createElement('a');
         main.className = 'task-main';
+        const destination = { ...listRoute(), view: 'detail', taskId: task.id };
+        main.setAttribute('href', routePath(destination));
         const title = document.createElement('div');
         title.className = 'task-title';
         title.textContent = task.title || '(無題)';
@@ -599,7 +658,11 @@
           removeTask(task, li);
         });
         check.addEventListener('click', () => completeTask(task, li, check));
-        main.addEventListener('click', () => openDetail(task));
+        main.addEventListener('click', event => {
+          if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || (event.button && event.button !== 0)) return;
+          event.preventDefault();
+          return navigate(destination);
+        });
         li.appendChild(check);
         li.appendChild(main);
         li.appendChild(del);
@@ -608,10 +671,13 @@
 
       async function completeTask(task, li, check) {
         if (li.classList.contains('completing')) return;
+        const listId = currentListId;
         li.classList.add('completing');
         check.textContent = '✓';
         try {
-          await api('complete', { taskId: task.id, listId: currentListId });
+          await api('complete', { taskId: task.id, listId });
+          if (currentListId !== listId) return;
+          visibleTasks = visibleTasks.filter(t => t.id !== task.id);
           li.classList.add('removing');
           setTimeout(() => {
             li.remove();
@@ -627,8 +693,11 @@
       }
 
       async function removeTask(task, li) {
+        const listId = currentListId;
         try {
-          await api('delete', { taskId: task.id, listId: currentListId });
+          await api('delete', { taskId: task.id, listId });
+          if (currentListId !== listId) return;
+          visibleTasks = visibleTasks.filter(t => t.id !== task.id);
           deleteButtons.delete(task.id);
           li.remove();
           if (!tasksUl.children.length) empty.hidden = false;
@@ -668,8 +737,9 @@
         detailDue.value = detailOriginal.due;
         detailDueClear.hidden = !detailOriginal.due;
         detailList.textContent = listTitle.textContent;
-        detailCheck.textContent = '';
-        detailCheck.classList.remove('done');
+        detailCheck.textContent = task.status === 'completed' ? '✓' : '';
+        detailCheck.disabled = task.status === 'completed';
+        detailCheck.classList.toggle('done', task.status === 'completed');
         detailStatus.textContent = '';
         detailStatus.classList.remove('error');
         clearPendingDelete();
@@ -707,32 +777,35 @@
         detailStatus.classList.toggle('error', !!isError);
       }
 
-      async function closeDetail() {
-        if (!detailTask || detailSaving) return;
+      async function saveDetailEdits() {
+        if (detailSaving) return false;
         const fields = detailChanges();
-        if (!fields) {
-          exitDetail();
-          return;
-        }
+        if (!fields) return true;
         detailSaving = true;
         try {
           await api('update', { taskId: detailTask.id, listId: currentListId, ...fields });
-          detailSaving = false;
-          exitDetail();
+          visibleTasks = visibleTasks.map(task => task.id === detailTask.id ? {
+            ...task, ...fields,
+          } : task);
+          detailOriginal = { title: detailTitle.value.trim() || detailOriginal.title, notes: detailNotes.value, due: detailDue.value };
           showToast('保存しました');
-          loadTasks();
+          return true;
         } catch (err) {
+          if (err.unauthorized) backToSignIn('セッションが無効です。再度サインインしてください。');
+          else showDetailStatus('保存に失敗しました。', true);
+          return false;
+        } finally {
           detailSaving = false;
-          if (err.unauthorized) return backToSignIn('セッションが無効です。再度サインインしてください。');
-          // Stay on the detail view so the edits are not lost.
-          showDetailStatus('保存に失敗しました。', true);
         }
       }
 
-      $('detail-back').addEventListener('click', closeDetail);
+      $('detail-back').addEventListener('click', () => navigate(listRoute(), true));
+      $('detail-share').addEventListener('click', () => {
+        if (detailTask) return navigate({ ...listRoute(), view: 'share', taskId: detailTask.id });
+      });
 
       detailCheck.addEventListener('click', async () => {
-        if (!detailTask || detailSaving) return;
+        if (!detailTask || detailSaving || detailCheck.disabled) return;
         detailSaving = true;
         detailCheck.textContent = '✓';
         detailCheck.classList.add('done');
@@ -741,7 +814,9 @@
           detailSaving = false;
           exitDetail();
           showToast('完了しました');
-          loadTasks();
+          const route = listRoute();
+          canonicalize(route, true);
+          return loadTasks(route);
         } catch (err) {
           detailSaving = false;
           detailCheck.textContent = '';
@@ -764,7 +839,9 @@
           detailSaving = false;
           exitDetail();
           showToast('削除しました');
-          loadTasks();
+          const route = listRoute();
+          canonicalize(route, true);
+          return loadTasks(route);
         } catch (err) {
           detailSaving = false;
           if (err.unauthorized) return backToSignIn('セッションが無効です。再度サインインしてください。');
@@ -780,26 +857,124 @@
         detailDueClear.hidden = true;
       });
 
-      async function loadTasks() {
+      function renderRoute(route, task = null) {
+        if (route.view !== 'share' || !activeRoute || routePath(route) !== routePath(activeRoute)) {
+          shareUrl.value = '';
+          shareStatus.textContent = '';
+          shareStatus.classList.remove('error');
+        }
+        activeRoute = route;
+        exitDetail();
+        listsPanel.hidden = true;
+        editor.hidden = route.view !== 'new';
+        sharePanel.hidden = route.view !== 'share';
+        app.hidden = route.view === 'share';
+        addBar.hidden = route.view === 'share' || route.view === 'new';
+        if (route.view === 'new') editorTitle.focus();
+        if (route.view === 'detail' && task) openDetail(task);
+      }
+
+      async function loadTasks(requested = readRoute(), { reuse = false } = {}) {
         const seq = ++loadSeq;
+        const missingRoute = !requested;
+        const initial = requested || listRoute('@default');
+        let route = initial;
+        const updateMetadata = data => {
+          lists = data.lists || [];
+          if (data.listId && currentListId === '@default') defaultListId = data.listId;
+          else if (!defaultListId && currentListId === '@default') defaultListId = lists.find(l => l.id === '@default')?.id || '';
+        };
+        const needsList = missingRoute || route.listId !== currentListId;
+        if (needsList && activeRoute) {
+          tasksUl.replaceChildren();
+          empty.hidden = true;
+          addBar.hidden = true;
+        }
         showStatus('読み込み中…');
         try {
-          const data = await api('list', { listId: currentListId });
-          if (seq !== loadSeq) return;
-          lists = data.lists || [];
-          const current = lists.find(l => l.id === currentListId);
-          listTitle.textContent = current ? current.title : 'My Tasks';
-          clearPendingDelete();
-          deleteButtons.clear();
-          tasksUl.replaceChildren();
-          for (const task of data.tasks || []) tasksUl.appendChild(taskRow(task));
-          empty.hidden = tasksUl.children.length > 0;
+          let defaultData;
+          if (missingRoute || !route.listId) {
+            if (!lists.length || !defaultListId) {
+              defaultData = await api('list', { listId: '@default' });
+              if (seq !== loadSeq) return;
+              lists = defaultData.lists || [];
+              defaultListId = defaultData.listId || lists.find(l => l.id === '@default')?.id || defaultListId;
+            }
+            const matches = lists.filter(l => l.title === route.listName);
+            if (missingRoute || matches.length !== 1) {
+              if (defaultData) visibleTasks = defaultData.tasks || [];
+              else if (currentListId !== '@default') {
+                defaultData = await api('list', { listId: '@default' });
+                if (seq !== loadSeq) return;
+                visibleTasks = defaultData.tasks || [];
+              }
+              currentListId = '@default';
+              renderRoute(listRoute());
+              renderTaskList();
+              addBar.hidden = true;
+              showStatus('指定されたリストが見つかりません。', true);
+              return;
+            }
+            route = { ...route, listId: matches[0].id === defaultListId ? '@default' : matches[0].id };
+          }
+          const previous = currentListId;
+          currentListId = route.listId;
+          if (currentListId === '@default' && defaultData) {
+            updateMetadata(defaultData);
+            visibleTasks = defaultData.tasks || [];
+          } else if (!reuse || !activeRoute || previous !== currentListId) {
+            const data = await api('list', { listId: currentListId });
+            if (seq !== loadSeq) return;
+            updateMetadata(data);
+            visibleTasks = data.tasks || [];
+          }
+          let selectedTask = route.view === 'detail' ? visibleTasks.find(t => t.id === route.taskId) : null;
+          if (!selectedTask && route.view === 'detail') {
+            try {
+              const result = await api('get', { listId: currentListId, taskId: route.taskId });
+              if (seq !== loadSeq) return;
+              selectedTask = result.task?.id === route.taskId ? result.task : null;
+            } catch (err) {
+              if (seq !== loadSeq) return;
+              if (err.unauthorized) throw err;
+            }
+            if (!selectedTask) {
+              renderRoute(listRoute());
+              renderTaskList();
+              showStatus('指定されたタスクを表示できません。', true);
+              return;
+            }
+          }
+          canonicalize(route, true);
+          renderTaskList();
+          renderRoute(route, selectedTask);
           showStatus('');
         } catch (err) {
           if (seq !== loadSeq) return;
           if (err.unauthorized) return backToSignIn('セッションが無効です。再度サインインしてください。');
+          // A failed navigation must not leave the previous list's rows editable.
+          activeRoute = null;
+          visibleTasks = [];
+          tasksUl.replaceChildren();
+          app.hidden = false;
+          detail.hidden = true;
+          sharePanel.hidden = true;
+          editor.hidden = true;
+          detailTask = null;
+          detailOriginal = null;
+          addBar.hidden = true;
           showStatus('通信に失敗しました。再読み込みしてください。', true);
         }
+      }
+
+      function renderTaskList() {
+        const id = currentListId === '@default' ? defaultListId : currentListId;
+        listTitle.textContent = lists.find(l => l.id === id)?.title || 'My Tasks';
+        clearPendingDelete();
+        deleteButtons.clear();
+        tasksUl.replaceChildren();
+        for (const task of visibleTasks) tasksUl.appendChild(taskRow(task));
+        empty.hidden = tasksUl.children.length > 0;
       }
 
       function enterApp() {
@@ -807,13 +982,18 @@
         app.hidden = false;
         addBar.hidden = false;
         $('share-open').hidden = false;
-        currentListId = routeListId();
         loadTasks();
         checkUpdate();
       }
       function backToSignIn(message) {
         dropStoredSession();
         sessionToken = '';
+        loadSeq++;
+        activeRoute = null;
+        defaultListId = '';
+        visibleTasks = [];
+        lists = [];
+        tasksUl.replaceChildren();
         app.hidden = true;
         addBar.hidden = true;
         editor.hidden = true;
@@ -838,36 +1018,39 @@
         shareStatus.textContent = '';
         shareStatus.classList.remove('error');
       }
-      $('share-open').addEventListener('click', () => {
-        app.hidden = true;
-        addBar.hidden = true;
-        sharePanel.hidden = false;
-      });
+      $('share-open').addEventListener('click', () => navigate({ ...listRoute(), view: 'share' }));
       $('share-close').addEventListener('click', () => {
-        sharePanel.hidden = true;
-        app.hidden = false;
-        addBar.hidden = false;
+        if (activeRoute?.view === 'share') return navigate(parentRoute(activeRoute), true);
       });
       $('share-issue').addEventListener('click', async () => {
-        if (!sessionToken) return;
+        if (!sessionToken || activeRoute?.view !== 'share') return;
+        const issuingFor = activeRoute;
+        $('share-issue').disabled = true;
         shareStatus.textContent = '発行中…';
         shareStatus.classList.remove('error');
         try {
           const result = await postJson({ token: sessionToken, action: 'issue_share_link' });
-          if (result?.ok === true && typeof result.token === 'string') {
-            shareUrl.value = location.origin + appBase + '#share=' + result.token;
+          if (activeRoute !== issuingFor || !sessionToken) return;
+          if (result?.ok === true && /^[0-9a-f]{64}$/.test(result.token)) {
+            shareUrl.value = location.origin + routePath({
+              ...issuingFor, view: issuingFor.taskId ? 'detail' : 'list',
+            }) + '#share=' + result.token;
             shareStatus.textContent = '発行しました。有効期限は ' + formatDate(result.expiresAt) + ' までです。';
           } else {
             shareStatus.textContent = '発行できませんでした。';
             shareStatus.classList.add('error');
           }
         } catch {
-          shareStatus.textContent = '発行できませんでした。';
-          shareStatus.classList.add('error');
+          if (activeRoute === issuingFor) {
+            shareStatus.textContent = '発行できませんでした。';
+            shareStatus.classList.add('error');
+          }
+        } finally {
+          $('share-issue').disabled = false;
         }
       });
 
-      async function enterWithShare() {
+      async function enterWithShare(shareToken) {
         gateStatus.textContent = '共有リンクでログインを確認中…';
         gateStatus.classList.remove('error');
         try {
@@ -875,7 +1058,6 @@
           if (issued?.ok !== true || typeof issued.sessionToken !== 'string') return false;
           sessionToken = issued.sessionToken;
           saveSession(issued.sessionToken, issued.expiresAt);
-          try { history.replaceState(null, '', location.pathname + (location.search || '')); } catch {}
           gateStatus.textContent = '';
           enterApp();
           return true;
@@ -913,49 +1095,68 @@
         gis.renderButton(googleButton, { theme: 'outline', size: 'large', text: 'signin_with', shape: 'pill', locale: 'ja' });
       }
 
-      addOpen.addEventListener('click', () => {
-        editor.hidden = false;
-        addBar.hidden = true;
-        editorTitle.focus();
-      });
-      $('editor-cancel').addEventListener('click', () => {
-        editor.hidden = true;
-        addBar.hidden = false;
-      });
+      addOpen.addEventListener('click', () => navigate({ ...listRoute(), view: 'new' }));
+      $('editor-cancel').addEventListener('click', () => navigate(listRoute(), true));
       editor.addEventListener('submit', async event => {
         event.preventDefault();
+        if (activeRoute?.view !== 'new' || $('editor-add').disabled) return;
         const title = editorTitle.value.trim();
         if (!title) return;
         const notes = editorNotes.value.trim();
+        const listId = currentListId;
+        $('editor-add').disabled = true;
         try {
-          await api('add', { title, ...(notes ? { notes } : {}), listId: currentListId });
+          await api('add', { title, ...(notes ? { notes } : {}), listId });
+          if (currentListId !== listId || activeRoute?.view !== 'new') return;
           editorTitle.value = '';
           editorNotes.value = '';
-          editor.hidden = true;
-          addBar.hidden = false;
+          const route = listRoute();
+          canonicalize(route, true);
           showToast('追加しました');
-          loadTasks();
+          return loadTasks(route);
         } catch (err) {
           if (err.unauthorized) return backToSignIn('セッションが無効です。再度サインインしてください。');
           showStatus('追加に失敗しました。', true);
+        } finally {
+          $('editor-add').disabled = false;
         }
       });
 
-      window.addEventListener('popstate', () => {
-        if (!sessionToken) return;
-        const id = routeListId();
-        if (id !== currentListId) {
-          currentListId = id;
-          listsPanel.hidden = true;
-          loadTasks();
+      window.addEventListener('popstate', async () => {
+        if (!sessionToken || readShareToken()) return;
+        const route = readRoute();
+        const old = activeRoute;
+        if (!await saveDetailEdits()) {
+          if (sessionToken && old) canonicalize(old, true);
+          return;
+        }
+        return loadTasks(route, { reuse: true });
+      });
+
+      async function acceptShare() {
+        const token = readShareToken();
+        if (!token || testingShare) return false;
+        testingShare = true;
+        // A bearer token stays out of server logs and is removed even when rejected.
+        history.replaceState(history.state, '', location.pathname + (location.search || ''));
+        try { return await enterWithShare(token); }
+        finally { testingShare = false; }
+      }
+
+      window.addEventListener('hashchange', async () => {
+        if (readShareToken() && !await acceptShare()) {
+          gateStatus.textContent = '共有リンクが無効か、期限が切れています。';
+          gateStatus.classList.add('error');
+          if (sessionToken) {
+            showToast(gateStatus.textContent);
+            if (activeRoute) canonicalize(activeRoute, true);
+          }
         }
       });
 
       async function boot() {
-        if (shareToken) {
-          const entered = await enterWithShare();
-          if (entered) return;
-        }
+        const hasShare = Boolean(readShareToken());
+        if (hasShare && await acceptShare()) return;
         const stored = readStoredSession();
         if (stored) {
           sessionToken = stored.sessionToken;
@@ -963,7 +1164,7 @@
         } else {
           dropStoredSession();
         }
-        if (shareToken) {
+        if (hasShare) {
           gateStatus.textContent = '共有リンクが無効か、期限が切れています。';
           gateStatus.classList.add('error');
         }

@@ -80,7 +80,7 @@ class El {
   }
 }
 
-function loadPage(page, { pathname, hash = '', storage = {}, fetchHandler } = {}) {
+function loadPage(page, { pathname, search = '', hash = '', storage = {}, fetchHandler } = {}) {
   const html = readFileSync(page.file, 'utf8');
   const byId = {};
   for (const match of html.matchAll(/<(\w+)[^>]*\bid="([^"]+)"/g)) {
@@ -93,17 +93,22 @@ function loadPage(page, { pathname, hash = '', storage = {}, fetchHandler } = {}
   const store = new Map(Object.entries(storage));
   const location = {
     pathname: pathname || page.base,
-    search: '',
+    search,
     hash,
     origin: 'https://freddiefujiwara.com',
     href: 'https://freddiefujiwara.com' + (pathname || page.base),
     replacedTo: '',
     replace(url) { this.replacedTo = url; },
   };
+  const applyLocation = url => {
+    const parsed = new URL(url, location.origin);
+    Object.assign(location, { pathname: parsed.pathname, search: parsed.search, hash: parsed.hash, href: parsed.href });
+  };
   const history = {
+    state: null,
     calls: [],
-    pushState(_state, _title, url) { this.calls.push(['push', url]); if (url) location.pathname = url; },
-    replaceState(_state, _title, url) { this.calls.push(['replace', url]); if (url) location.pathname = url; },
+    pushState(state, _title, url) { this.calls.push(['push', url]); this.state = state; if (url) applyLocation(url); },
+    replaceState(state, _title, url) { this.calls.push(['replace', url]); this.state = state; if (url) applyLocation(url); },
   };
   const fetchCalls = [];
   const fetch = async (url, options = {}) => {
@@ -137,6 +142,7 @@ function loadPage(page, { pathname, hash = '', storage = {}, fetchHandler } = {}
     history,
     fetch,
     URL,
+    URLSearchParams,
     google,
     setTimeout: (fn, ms, ...args) => setTimeout(fn, Math.min(ms ?? 0, 5), ...args),
     clearTimeout,
@@ -148,7 +154,7 @@ function loadPage(page, { pathname, hash = '', storage = {}, fetchHandler } = {}
   });
   const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
   runInContext(script, context);
-  return { byId, store, location, history, fetchCalls, windowListeners, gis };
+  return { byId, store, location, history, fetchCalls, windowListeners, gis, applyLocation };
 }
 
 const tick = () => new Promise(resolve => setTimeout(resolve, 15));
@@ -496,7 +502,7 @@ for (const page of pages) {
     const listCalls = seen.filter(b => b.action === 'list');
     assert.equal(listCalls[listCalls.length - 1].listId, 'list-b');
     assert.deepEqual(history.calls[history.calls.length - 1],
-      ['push', page.base + 'l/list-b']);
+      ['push', page.base + encodeURIComponent('買い物')]);
     assert.equal(byId['list-title'].textContent, '買い物');
   });
 
@@ -781,7 +787,7 @@ for (const page of pages) {
     await tick();
     assert.equal(
       byId['share-url'].value,
-      'https://freddiefujiwara.com' + page.base + '#share=' + issuedToken);
+      'https://freddiefujiwara.com' + page.base + 'My%20Tasks#share=' + issuedToken);
     assert.match(byId['share-status'].textContent, /発行しました。有効期限は/);
     await byId['share-close'].fire('click');
     assert.equal(byId['share'].hidden, true);
@@ -866,8 +872,175 @@ test('both pages use Google Sign-In and keep no token gate', () => {
   }
 });
 
-test('404.html bounces deep links back into the app', () => {
+test('404.html preserves named URLs, query and private fragment in each environment', () => {
   const html = readFileSync('404.html', 'utf8');
-  assert.match(html, /['"]\?\/['"]/);
-  assert.match(html, /staging/);
+  const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+  for (const page of pages) {
+    const pathname = page.base + 'My%20Tasks/t1';
+    const search = '?v=2&mode=test';
+    const hash = '#share=' + 'a'.repeat(64);
+    let replaced;
+    runInContext(script, createContext({ location: { pathname, search, hash, replace: url => { replaced = url; } } }));
+    const bounced = new URL(replaced, 'https://freddiefujiwara.com');
+    assert.equal(bounced.pathname, page.base);
+    assert.equal(bounced.searchParams.get('_task_route'), pathname + search);
+    assert.equal(bounced.hash, hash);
+    assert.equal(bounced.search.includes(hash.slice(1)), false);
+  }
+  for (const pathname of ['/outside/path', '/tasks/', '/tasks/staging/', '/tasks/staging']) {
+    runInContext(script, createContext({ location: { pathname, replace: () => assert.fail('redirect loop') } }));
+  }
 });
+
+for (const page of pages) {
+  const realLists = [
+    { id: 'secondary', title: '買い物 / 食材' },
+    { id: 'default-real', title: 'My Tasks' },
+    { id: 'dup-a', title: '同じ' },
+    { id: 'dup-b', title: '同じ' },
+    { id: 'reserved', title: 'staging' },
+  ];
+  const realTasks = [{ ...sampleTasks[0], id: 'task-id-1' }];
+  const auth = { [page.sessionKey]: storedSession('sess') };
+  const handler = (seen = [], extra = () => undefined) => defaultHandler(body => {
+    seen.push(body);
+    return extra(body) || apiOk({
+      ok: true, listId: body.listId === '@default' ? 'default-real' : body.listId, lists: realLists, tasks: realTasks,
+    });
+  });
+
+  test(`${page.name}: named task URLs reload directly and list/card navigation tracks history`, async () => {
+    const root = page.base + 'My%20Tasks';
+    const deep = root + '/task-id-1';
+    const env = loadPage(page, { pathname: deep, storage: auth, fetchHandler: handler() });
+    await tick();
+    assert.equal(env.byId['detail'].hidden, false);
+    assert.equal(env.byId['detail-title'].value, realTasks[0].title);
+    await env.byId['detail-back'].fire('click');
+    assert.equal(env.location.pathname, root);
+    const row = env.byId['tasks'].children[0].find(el => el.className === 'task-main');
+    assert.equal(row.getAttribute('href'), deep);
+    await row.fire('click');
+    assert.equal(env.location.pathname, deep);
+    env.applyLocation(root);
+    await env.windowListeners.popstate[0]();
+    assert.equal(env.byId['app'].hidden, false);
+    env.applyLocation(deep);
+    await env.windowListeners.popstate[0]();
+    assert.equal(env.byId['detail'].hidden, false);
+    assert.equal(env.byId['detail-title'].value, realTasks[0].title);
+  });
+
+  test(`${page.name}: browser Back saves edits and failed saves retain the draft and detail URL`, async () => {
+    const seen = [];
+    let fail = true;
+    const root = page.base + 'My%20Tasks';
+    const deep = root + '/task-id-1';
+    const env = loadPage(page, {
+      pathname: deep, storage: auth, fetchHandler: handler(seen, body =>
+        body.action === 'update' ? apiOk({ ok: !fail, error: fail ? 'temporary failure' : undefined }) : undefined),
+    });
+    await tick();
+    env.byId['detail-notes'].value = '新しいメモ';
+    env.applyLocation(root);
+    await env.windowListeners.popstate[0]();
+    assert.equal(env.location.pathname, deep);
+    assert.equal(env.byId['detail-notes'].value, '新しいメモ');
+    assert.equal(env.byId['detail'].hidden, false);
+    fail = false;
+    env.applyLocation(root);
+    await env.windowListeners.popstate[0]();
+    assert.equal(env.byId['detail'].hidden, true);
+    assert.equal(env.byId['tasks'].children[0].find(el => el.className === 'task-notes').textContent, '新しいメモ');
+    assert.deepEqual(seen.filter(call => call.action === 'update').map(call => call.taskId), ['task-id-1','task-id-1']);
+  });
+
+  test(`${page.name}: named Unicode and legacy list IDs resolve to the same destination`, async () => {
+    for (const route of ['l/secondary', encodeURIComponent('買い物 / 食材')]) {
+      const seen = [];
+      const env = loadPage(page, { pathname: page.base + route, storage: auth, fetchHandler: handler(seen) });
+      await tick();
+      assert.equal(env.byId['list-title'].textContent, '買い物 / 食材');
+      assert.equal(env.location.pathname, page.base + encodeURIComponent('買い物 / 食材'));
+      assert.ok(seen.some(body => body.action === 'list' && body.listId === 'secondary'));
+    }
+  });
+
+  test(`${page.name}: reserved or duplicate titles keep ID links without selecting the wrong list`, async () => {
+    for (const id of ['dup-a','dup-b','reserved']) {
+      const env = loadPage(page, { pathname: page.base + 'l/' + id + '/task-id-1', storage: auth, fetchHandler: handler() });
+      await tick();
+      assert.equal(env.location.pathname, page.base + 'l/' + id + '/task-id-1');
+      assert.equal(env.byId['detail'].hidden, false);
+    }
+    for (const invalid of ['%E0%A4%A', encodeURIComponent('同じ'), 'Unknown']) {
+      const env = loadPage(page, { pathname: page.base + invalid, storage: auth, fetchHandler: handler() });
+      await tick();
+      assert.match(env.byId['status'].textContent, /リストが見つかりません/);
+      assert.equal(env.byId['add-bar'].hidden, true);
+    }
+  });
+
+  test(`${page.name}: add and share screens reload, and an issued task link opens the original detail`, async () => {
+    const root = page.base + 'My%20Tasks';
+    const deep = root + '/task-id-1';
+    const token = 'c'.repeat(64);
+    const env = loadPage(page, { pathname: root + '/-/new', storage: auth, fetchHandler: handler() });
+    await tick();
+    assert.equal(env.byId['editor'].hidden, false);
+    await env.byId['editor-cancel'].fire('click');
+    assert.equal(env.location.pathname, root);
+
+    const share = loadPage(page, { pathname: root + '/-/share/task-id-1', storage: auth, fetchHandler: handler([], body =>
+      body.action === 'issue_share_link' ? apiOk({ ok: true, token, expiresAt: futureExpiry() }) : undefined),
+    });
+    await tick();
+    assert.equal(share.byId['share'].hidden, false);
+    await share.byId['share-issue'].fire('click');
+    assert.equal(share.byId['share-url'].value, share.location.origin + deep + '#share=' + token);
+    assert.equal(share.location.hash, '');
+    await share.byId['share-close'].fire('click');
+    assert.equal(share.location.pathname, deep);
+    assert.equal(share.byId['detail'].hidden, false);
+    assert.equal(share.byId['share-url'].value, '');
+    const calls = [];
+    const recipient = loadPage(page, {
+      search: '?_task_route=' + encodeURIComponent(deep),
+      hash: '#share=' + token,
+      fetchHandler: handler(calls, body => body.action === 'validate_share'
+        ? apiOk({ ok: true, sessionToken: 'recipient', expiresAt: futureExpiry() }) : undefined),
+    });
+    await tick();
+    assert.equal(calls[0].action, 'validate_share');
+    assert.equal(calls[0].share_token, token);
+    assert.equal(calls[1].token, 'recipient');
+    assert.equal(recipient.location.pathname, deep);
+    assert.equal(recipient.location.hash, '');
+    assert.equal(recipient.byId['detail-title'].value, realTasks[0].title);
+  });
+
+  test(`${page.name}: when a completed task is absent from the list, fetch only that authorized detail`, async () => {
+    const seen = [];
+    const completed = { ...realTasks[0], id: 'completed-id', status: 'completed' };
+    const env = loadPage(page, {
+      pathname: page.base + 'My%20Tasks/completed-id', storage: auth,
+      fetchHandler: handler(seen, body => body.action === 'get' ? apiOk({ ok: true, task: completed }) : undefined),
+    });
+    await tick();
+    assert.equal(env.byId['detail'].hidden, false);
+    assert.equal(env.byId['detail-check'].disabled, true);
+    assert.equal(seen.filter(body => body.action === 'get').length, 1);
+    assert.equal(seen.at(-1).taskId, 'completed-id');
+  });
+
+  test(`${page.name}: an invalid initial link does not retain the bearer in the address`, async () => {
+    const env = loadPage(page, {
+      pathname: page.base + 'My%20Tasks/task-id-1', hash: '#share=' + 'b'.repeat(64),
+      fetchHandler: handler([], body => body.action === 'validate_share' ? apiOk({ ok: false, error: 'unauthorized' }) : undefined),
+    });
+    await tick();
+    assert.equal(env.location.hash, '');
+    assert.equal(env.byId['detail'].hidden, true);
+    assert.match(env.byId['gate-status'].textContent, /無効か、期限/);
+  });
+}
