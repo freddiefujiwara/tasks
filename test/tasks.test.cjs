@@ -80,7 +80,7 @@ class El {
   }
 }
 
-function loadPage(page, { pathname, storage = {}, fetchHandler } = {}) {
+function loadPage(page, { pathname, hash = '', storage = {}, fetchHandler } = {}) {
   const html = readFileSync(page.file, 'utf8');
   const byId = {};
   for (const match of html.matchAll(/<(\w+)[^>]*\bid="([^"]+)"/g)) {
@@ -94,7 +94,8 @@ function loadPage(page, { pathname, storage = {}, fetchHandler } = {}) {
   const location = {
     pathname: pathname || page.base,
     search: '',
-    hash: '',
+    hash,
+    origin: 'https://freddiefujiwara.com',
     href: 'https://freddiefujiwara.com' + (pathname || page.base),
     replacedTo: '',
     replace(url) { this.replacedTo = url; },
@@ -696,6 +697,130 @@ for (const page of pages) {
     assert.equal(call.taskId, 't1');
     assert.equal(byId['detail'].hidden, true);
     assert.equal(byId['app'].hidden, false);
+  });
+
+  test(`${page.name}: a share link signs in without Google and stores the exchanged session`, async () => {
+    const shareToken = 'a'.repeat(64);
+    const seen = [];
+    const api = async body => {
+      seen.push(body);
+      if (body.action === 'validate_share') {
+        assert.equal(body.share_token, shareToken);
+        return apiOk({ ok: true, sessionToken: 'sess-share', expiresAt: futureExpiry() });
+      }
+      assert.equal(body.token, 'sess-share');
+      return apiOk({ ok: true, lists: sampleLists, tasks: sampleTasks });
+    };
+    const { byId, store, history } = loadPage(page, {
+      hash: '#share=' + shareToken,
+      fetchHandler: defaultHandler(api),
+    });
+    await tick();
+    assert.equal(byId['gate'].hidden, true);
+    assert.equal(byId['app'].hidden, false);
+    assert.equal(byId['tasks'].children.length, 2);
+    const stored = JSON.parse(store.get(page.sessionKey));
+    assert.equal(stored.sessionToken, 'sess-share');
+    // The fragment is stripped from the URL after the exchange.
+    assert.ok(history.calls.some(([kind, url]) => kind === 'replace' && !String(url).includes('#')));
+    // A share session is a normal session: the owner UI (share
+    // link button included) is available, as in /gmail.
+    assert.equal(byId['share-open'].hidden, false);
+  });
+
+  test(`${page.name}: an invalid share link falls back to the gate with an error`, async () => {
+    const api = async () => apiOk({ ok: false, error: 'unauthorized' });
+    const { byId, store } = loadPage(page, {
+      hash: '#share=' + 'b'.repeat(64),
+      fetchHandler: defaultHandler(api),
+    });
+    await tick();
+    assert.equal(byId['gate'].hidden, false);
+    assert.equal(byId['app'].hidden, true);
+    assert.equal(store.get(page.sessionKey), undefined);
+    assert.match(byId['gate-status'].textContent, /共有リンクが無効か、期限が切れています/);
+  });
+
+  test(`${page.name}: a malformed share fragment is ignored`, async () => {
+    const seen = [];
+    const api = async body => {
+      seen.push(body);
+      return apiOk({ ok: true, lists: sampleLists, tasks: [] });
+    };
+    const { byId } = loadPage(page, {
+      hash: '#share=not-a-token',
+      fetchHandler: defaultHandler(api),
+    });
+    await tick();
+    assert.equal(seen.some(b => b.action === 'validate_share'), false);
+    assert.equal(byId['gate'].hidden, false);
+    assert.equal(byId['gate-status'].textContent, '');
+  });
+
+  test(`${page.name}: the owner issues a share link from the share panel`, async () => {
+    const issuedToken = 'c'.repeat(64);
+    const seen = [];
+    const api = async body => {
+      seen.push(body);
+      if (body.action === 'issue_share_link') {
+        assert.equal(body.token, 'sess');
+        return apiOk({ ok: true, token: issuedToken, expiresAt: futureExpiry() });
+      }
+      return apiOk({ ok: true, lists: sampleLists, tasks: sampleTasks });
+    };
+    const { byId } = loadPage(page, {
+      storage: { [page.sessionKey]: storedSession('sess') },
+      fetchHandler: defaultHandler(api),
+    });
+    await tick();
+    assert.equal(byId['share-open'].hidden, false);
+    await byId['share-open'].fire('click');
+    assert.equal(byId['share'].hidden, false);
+    assert.equal(byId['app'].hidden, true);
+    await byId['share-issue'].fire('click');
+    await tick();
+    assert.equal(
+      byId['share-url'].value,
+      'https://freddiefujiwara.com' + page.base + '#share=' + issuedToken);
+    assert.match(byId['share-status'].textContent, /発行しました。有効期限は/);
+    await byId['share-close'].fire('click');
+    assert.equal(byId['share'].hidden, true);
+    assert.equal(byId['app'].hidden, false);
+  });
+
+  test(`${page.name}: a failed issue reports an error in the share panel`, async () => {
+    const api = async body => {
+      if (body.action === 'issue_share_link') return apiOk({ ok: false, error: 'unauthorized' });
+      return apiOk({ ok: true, lists: sampleLists, tasks: [] });
+    };
+    const { byId } = loadPage(page, {
+      storage: { [page.sessionKey]: storedSession('sess') },
+      fetchHandler: defaultHandler(api),
+    });
+    await tick();
+    await byId['share-open'].fire('click');
+    await byId['share-issue'].fire('click');
+    await tick();
+    assert.equal(byId['share-url'].value, '');
+    assert.match(byId['share-status'].textContent, /発行できませんでした/);
+    assert.equal(byId['share-status'].classList.contains('error'), true);
+  });
+
+  test(`${page.name}: sign-out hides the share UI and clears the panel`, async () => {
+    const api = async () => apiOk({ ok: true, lists: sampleLists, tasks: [] });
+    const { byId } = loadPage(page, {
+      storage: { [page.sessionKey]: storedSession('sess') },
+      fetchHandler: defaultHandler(api),
+    });
+    await tick();
+    await byId['share-open'].fire('click');
+    byId['share-url'].value = 'https://example.invalid/#share=x';
+    await byId['share-close'].fire('click');
+    await byId['sign-out'].fire('click');
+    assert.equal(byId['gate'].hidden, false);
+    assert.equal(byId['share-open'].hidden, true);
+    assert.equal(byId['share'].hidden, true);
+    assert.equal(byId['share-url'].value, '');
   });
 
   test(`${page.name}: a failed save stays on the detail view with an error`, async () => {
