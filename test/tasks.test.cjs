@@ -415,6 +415,165 @@ for (const page of pages) {
     await new Promise(resolve => setTimeout(resolve, 10));
     assert.equal(byId['update-bar'].classList.contains('show'), true);
   });
+
+  test(`${page.name}: tapping a task opens the detail view with its fields`, async () => {
+    const api = async body => {
+      if (body.action === 'list') return apiOk({ ok: true, lists: sampleLists, tasks: sampleTasks });
+      return apiOk({ ok: true });
+    };
+    const { byId } = loadPage(page, {
+      storage: { [page.sessionKey]: storedSession('sess') },
+      fetchHandler: defaultHandler(api),
+    });
+    await tick();
+    const main = byId['tasks'].children[0].find(el => el.className === 'task-main');
+    await main.fire('click');
+    assert.equal(byId['detail'].hidden, false);
+    assert.equal(byId['app'].hidden, true);
+    assert.equal(byId['add-bar'].hidden, true);
+    assert.equal(byId['detail-title'].value, '牛乳を買う');
+    assert.equal(byId['detail-notes'].value, 'メモ1\n2行目');
+    assert.equal(byId['detail-due'].value, '2026-12-06');
+    assert.equal(byId['detail-due-clear'].hidden, false);
+    assert.equal(byId['detail-list'].textContent, 'My Tasks');
+  });
+
+  test(`${page.name}: editing and going back saves via update and returns to the list`, async () => {
+    const seen = [];
+    const api = async body => {
+      seen.push(body);
+      if (body.action === 'list') return apiOk({ ok: true, lists: sampleLists, tasks: sampleTasks });
+      return apiOk({ ok: true, task: { ...sampleTasks[0], title: '新しいタイトル', notes: '新しいメモ' } });
+    };
+    const { byId } = loadPage(page, {
+      storage: { [page.sessionKey]: storedSession('sess') },
+      fetchHandler: defaultHandler(api),
+    });
+    await tick();
+    await byId['tasks'].children[0].find(el => el.className === 'task-main').fire('click');
+    byId['detail-title'].value = '新しいタイトル';
+    byId['detail-notes'].value = '新しいメモ';
+    await byId['detail-back'].fire('click');
+    await tick();
+    const call = seen.find(b => b.action === 'update');
+    assert.ok(call);
+    assert.equal(call.taskId, 't1');
+    assert.equal(call.listId, '@default');
+    assert.equal(call.title, '新しいタイトル');
+    assert.equal(call.notes, '新しいメモ');
+    assert.equal('due' in call, false);
+    assert.equal(byId['detail'].hidden, true);
+    assert.equal(byId['app'].hidden, false);
+    assert.equal(byId['toast'].textContent, '保存しました');
+  });
+
+  test(`${page.name}: going back without changes does not call update`, async () => {
+    const seen = [];
+    const api = async body => {
+      seen.push(body);
+      if (body.action === 'list') return apiOk({ ok: true, lists: sampleLists, tasks: sampleTasks });
+      return apiOk({ ok: true });
+    };
+    const { byId } = loadPage(page, {
+      storage: { [page.sessionKey]: storedSession('sess') },
+      fetchHandler: defaultHandler(api),
+    });
+    await tick();
+    await byId['tasks'].children[0].find(el => el.className === 'task-main').fire('click');
+    await byId['detail-back'].fire('click');
+    await tick();
+    assert.equal(seen.some(b => b.action === 'update'), false);
+    assert.equal(byId['detail'].hidden, true);
+    assert.equal(byId['app'].hidden, false);
+  });
+
+  test(`${page.name}: setting a due date in detail sends it as an RFC3339 timestamp`, async () => {
+    const seen = [];
+    const api = async body => {
+      seen.push(body);
+      if (body.action === 'list') return apiOk({ ok: true, lists: sampleLists, tasks: sampleTasks });
+      return apiOk({ ok: true, task: { ...sampleTasks[1], due: '2026-12-20T00:00:00.000Z' } });
+    };
+    const { byId } = loadPage(page, {
+      storage: { [page.sessionKey]: storedSession('sess') },
+      fetchHandler: defaultHandler(api),
+    });
+    await tick();
+    // t2 has no due date yet.
+    await byId['tasks'].children[1].find(el => el.className === 'task-main').fire('click');
+    assert.equal(byId['detail-due'].value, '');
+    byId['detail-due'].value = '2026-12-20';
+    await byId['detail-back'].fire('click');
+    await tick();
+    const call = seen.find(b => b.action === 'update');
+    assert.ok(call);
+    assert.equal(call.taskId, 't2');
+    assert.equal(call.due, '2026-12-20T00:00:00.000Z');
+  });
+
+  test(`${page.name}: clearing the due date in detail sends an empty due`, async () => {
+    const seen = [];
+    const api = async body => {
+      seen.push(body);
+      if (body.action === 'list') return apiOk({ ok: true, lists: sampleLists, tasks: sampleTasks });
+      return apiOk({ ok: true, task: { ...sampleTasks[0], due: null } });
+    };
+    const { byId } = loadPage(page, {
+      storage: { [page.sessionKey]: storedSession('sess') },
+      fetchHandler: defaultHandler(api),
+    });
+    await tick();
+    await byId['tasks'].children[0].find(el => el.className === 'task-main').fire('click');
+    await byId['detail-due-clear'].fire('click');
+    assert.equal(byId['detail-due'].value, '');
+    await byId['detail-back'].fire('click');
+    await tick();
+    const call = seen.find(b => b.action === 'update');
+    assert.ok(call);
+    assert.equal(call.taskId, 't1');
+    assert.equal(call.due, '');
+  });
+
+  test(`${page.name}: the detail check completes the task`, async () => {
+    const seen = [];
+    const api = async body => {
+      seen.push(body);
+      if (body.action === 'list') return apiOk({ ok: true, lists: sampleLists, tasks: sampleTasks });
+      return apiOk({ ok: true, task: { ...sampleTasks[0], status: 'completed' } });
+    };
+    const { byId } = loadPage(page, {
+      storage: { [page.sessionKey]: storedSession('sess') },
+      fetchHandler: defaultHandler(api),
+    });
+    await tick();
+    await byId['tasks'].children[0].find(el => el.className === 'task-main').fire('click');
+    await byId['detail-check'].fire('click');
+    await tick();
+    const call = seen.find(b => b.action === 'complete');
+    assert.ok(call);
+    assert.equal(call.taskId, 't1');
+    assert.equal(byId['detail'].hidden, true);
+    assert.equal(byId['app'].hidden, false);
+  });
+
+  test(`${page.name}: a failed save stays on the detail view with an error`, async () => {
+    const api = async body => {
+      if (body.action === 'list') return apiOk({ ok: true, lists: sampleLists, tasks: sampleTasks });
+      return apiOk({ ok: false, error: 'boom' });
+    };
+    const { byId } = loadPage(page, {
+      storage: { [page.sessionKey]: storedSession('sess') },
+      fetchHandler: defaultHandler(api),
+    });
+    await tick();
+    await byId['tasks'].children[0].find(el => el.className === 'task-main').fire('click');
+    byId['detail-title'].value = '変わるはず';
+    await byId['detail-back'].fire('click');
+    await tick();
+    assert.equal(byId['detail'].hidden, false);
+    assert.equal(byId['detail-title'].value, '変わるはず');
+    assert.match(byId['detail-status'].textContent, /保存に失敗しました/);
+  });
 }
 
 test('icon and manifest files are wired in both pages', () => {
