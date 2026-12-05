@@ -303,6 +303,148 @@ for (const page of pages) {
     assert.equal(byId['tasks'].children.length, 1);
   });
 
+  test(`${page.name}: delete confirmation is keyed by task ID, not by row position`, async () => {
+    const seen = [];
+    const api = async body => {
+      seen.push(body);
+      if (body.action === 'list') return apiOk({ ok: true, lists: sampleLists, tasks: sampleTasks });
+      return apiOk({ ok: true });
+    };
+    const { byId } = loadPage(page, {
+      storage: { [page.sessionKey]: storedSession('sess') },
+      fetchHandler: defaultHandler(api),
+    });
+    await tick();
+    const delOf = index => byId['tasks'].children[index].find(el => el.classList.contains('del'));
+    // Arm the second row (t2): only t2's button shows the confirmation.
+    await delOf(1).fire('click');
+    assert.equal(delOf(1).textContent, '削除しますか？');
+    assert.equal(delOf(0).textContent, '×');
+    // Arming another row moves the confirmation to that task and
+    // disarms the first one — the state follows the task ID.
+    await delOf(0).fire('click');
+    assert.equal(delOf(0).textContent, '削除しますか？');
+    assert.equal(delOf(1).textContent, '×');
+    assert.equal(seen.some(b => b.action === 'delete'), false);
+    // The confirming tap deletes the armed task (t1), never t2.
+    await delOf(0).fire('click');
+    await tick();
+    const deletes = seen.filter(b => b.action === 'delete');
+    assert.equal(deletes.length, 1);
+    assert.equal(deletes[0].taskId, 't1');
+  });
+
+  test(`${page.name}: reloading the list clears the delete confirmation instead of moving it to another task`, async () => {
+    const seen = [];
+    let added = false;
+    const api = async body => {
+      seen.push(body);
+      if (body.action === 'list') {
+        const tasks = added
+          ? [{ id: 't3', title: '新しいタスク', notes: '', status: 'needsAction', due: null, updated: null }, ...sampleTasks]
+          : sampleTasks;
+        return apiOk({ ok: true, lists: sampleLists, tasks });
+      }
+      if (body.action === 'add') {
+        added = true;
+        return apiOk({ ok: true, task: { id: 't3' } });
+      }
+      return apiOk({ ok: true });
+    };
+    const { byId } = loadPage(page, {
+      storage: { [page.sessionKey]: storedSession('sess') },
+      fetchHandler: defaultHandler(api),
+    });
+    await tick();
+    const delOf = index => byId['tasks'].children[index].find(el => el.classList.contains('del'));
+    // Arm t2's delete (second row), then force a reload by adding a
+    // task: the list re-renders with t3 first, so t1 takes over t2's
+    // old position and t2 moves to the third row.
+    await delOf(1).fire('click');
+    assert.equal(delOf(1).textContent, '削除しますか？');
+    await byId['add-open'].fire('click');
+    byId['editor-title'].value = '新しいタスク';
+    await byId['editor'].fire('submit');
+    await tick();
+    assert.equal(byId['tasks'].children.length, 3);
+    // No row kept the confirmation: not the row now at t2's old
+    // position (t1), and not t2's own new row either.
+    for (let i = 0; i < 3; i++) {
+      assert.equal(delOf(i).textContent, '×');
+      assert.equal(delOf(i).classList.contains('confirm'), false);
+    }
+    assert.equal(seen.some(b => b.action === 'delete'), false);
+    // A single tap on the row that took over the position only arms
+    // it — it must not delete that task.
+    await delOf(1).fire('click');
+    assert.equal(seen.some(b => b.action === 'delete'), false);
+    assert.equal(delOf(1).textContent, '削除しますか？');
+  });
+
+  test(`${page.name}: no delete confirmation survives a completed delete`, async () => {
+    const seen = [];
+    const api = async body => {
+      seen.push(body);
+      if (body.action === 'list') return apiOk({ ok: true, lists: sampleLists, tasks: sampleTasks });
+      return apiOk({ ok: true });
+    };
+    const { byId } = loadPage(page, {
+      storage: { [page.sessionKey]: storedSession('sess') },
+      fetchHandler: defaultHandler(api),
+    });
+    await tick();
+    const delOf = index => byId['tasks'].children[index].find(el => el.classList.contains('del'));
+    // Delete t1 with the two-tap flow; t2's row slides up into t1's
+    // old position.
+    await delOf(0).fire('click');
+    await delOf(0).fire('click');
+    await tick();
+    assert.equal(seen.filter(b => b.action === 'delete').length, 1);
+    assert.equal(byId['tasks'].children.length, 1);
+    // The row that moved up must not show the confirmation...
+    assert.equal(delOf(0).textContent, '×');
+    assert.equal(delOf(0).classList.contains('confirm'), false);
+    // ...and a single tap on it only arms it, deleting nothing more.
+    await delOf(0).fire('click');
+    assert.equal(seen.filter(b => b.action === 'delete').length, 1);
+    assert.equal(delOf(0).textContent, '削除しますか？');
+  });
+
+  test(`${page.name}: the detail delete confirmation belongs to the open task only`, async () => {
+    const seen = [];
+    const api = async body => {
+      seen.push(body);
+      if (body.action === 'list') return apiOk({ ok: true, lists: sampleLists, tasks: sampleTasks });
+      return apiOk({ ok: true });
+    };
+    const { byId } = loadPage(page, {
+      storage: { [page.sessionKey]: storedSession('sess') },
+      fetchHandler: defaultHandler(api),
+    });
+    await tick();
+    const openDetailAt = async index => {
+      await byId['tasks'].children[index].find(el => el.className === 'task-main').fire('click');
+    };
+    // Arm the delete in t1's detail, then leave without confirming.
+    await openDetailAt(0);
+    await byId['detail-del'].fire('click');
+    assert.equal(byId['detail-del'].textContent, '削除しますか？');
+    await byId['detail-back'].fire('click');
+    // In t2's detail the button starts disarmed...
+    await openDetailAt(1);
+    assert.equal(byId['detail-del'].textContent, '×');
+    assert.equal(byId['detail-del'].classList.contains('confirm'), false);
+    // ...the first tap only arms it, and the second deletes t2 —
+    // never the previously armed t1.
+    await byId['detail-del'].fire('click');
+    assert.equal(seen.some(b => b.action === 'delete'), false);
+    await byId['detail-del'].fire('click');
+    await tick();
+    const deletes = seen.filter(b => b.action === 'delete');
+    assert.equal(deletes.length, 1);
+    assert.equal(deletes[0].taskId, 't2');
+  });
+
   test(`${page.name}: adding a task posts add and reloads the list`, async () => {
     const seen = [];
     let listsServed = 0;

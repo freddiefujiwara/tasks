@@ -468,6 +468,48 @@
         return (d.getMonth() + 1) + '月' + d.getDate() + '日';
       }
 
+      // Delete confirmation ("削除しますか？") state, keyed by task
+      // ID — never by row position. Rows are rebuilt on every render,
+      // so the armed state lives here and is re-applied to the fresh
+      // buttons from it. It is cleared on every render, reload and
+      // delete, so it can never drift onto a different task.
+      let pendingDeleteId = null;
+      let pendingDeleteTimer = 0;
+      const deleteButtons = new Map();
+
+      function syncDeleteButtons() {
+        for (const [id, btn] of deleteButtons) {
+          const armed = pendingDeleteId === id;
+          btn.classList.toggle('confirm', armed);
+          btn.textContent = armed ? '削除しますか？' : '×';
+        }
+        if (detailTask) {
+          const armed = pendingDeleteId === detailTask.id;
+          detailDel.classList.toggle('confirm', armed);
+          detailDel.textContent = armed ? '削除しますか？' : '×';
+        }
+      }
+
+      function clearPendingDelete() {
+        pendingDeleteId = null;
+        if (pendingDeleteTimer) {
+          clearTimeout(pendingDeleteTimer);
+          pendingDeleteTimer = 0;
+        }
+        syncDeleteButtons();
+      }
+
+      function armPendingDelete(id) {
+        if (pendingDeleteTimer) clearTimeout(pendingDeleteTimer);
+        pendingDeleteId = id;
+        pendingDeleteTimer = setTimeout(() => {
+          pendingDeleteTimer = 0;
+          pendingDeleteId = null;
+          syncDeleteButtons();
+        }, 3000);
+        syncDeleteButtons();
+      }
+
       function taskRow(task) {
         const li = document.createElement('li');
         li.className = 'task';
@@ -499,16 +541,15 @@
         del.className = 'del';
         del.textContent = '×';
         del.setAttribute('aria-label', '削除');
+        deleteButtons.set(task.id, del);
         del.addEventListener('click', () => {
-          if (!del.classList.contains('confirm')) {
-            del.classList.add('confirm');
-            del.textContent = '削除しますか？';
-            setTimeout(() => {
-              del.classList.remove('confirm');
-              del.textContent = '×';
-            }, 3000);
+          if (pendingDeleteId !== task.id) {
+            armPendingDelete(task.id);
             return;
           }
+          // Clear first: the armed state must never outlive the
+          // delete it belongs to.
+          clearPendingDelete();
           removeTask(task, li);
         });
         check.addEventListener('click', () => completeTask(task, li, check));
@@ -542,12 +583,15 @@
       async function removeTask(task, li) {
         try {
           await api('delete', { taskId: task.id, listId: currentListId });
+          deleteButtons.delete(task.id);
           li.remove();
           if (!tasksUl.children.length) empty.hidden = false;
           showToast('削除しました');
         } catch (err) {
           if (err.unauthorized) return backToSignIn('セッションが無効です。再度サインインしてください。');
           showStatus('削除に失敗しました。', true);
+        } finally {
+          clearPendingDelete();
         }
       }
 
@@ -582,8 +626,7 @@
         detailCheck.classList.remove('done');
         detailStatus.textContent = '';
         detailStatus.classList.remove('error');
-        detailDel.classList.remove('confirm');
-        detailDel.textContent = '×';
+        clearPendingDelete();
         app.hidden = true;
         addBar.hidden = true;
         editor.hidden = true;
@@ -591,6 +634,7 @@
       }
 
       function exitDetail() {
+        clearPendingDelete();
         detailTask = null;
         detailOriginal = null;
         detail.hidden = true;
@@ -663,15 +707,11 @@
 
       detailDel.addEventListener('click', async () => {
         if (!detailTask || detailSaving) return;
-        if (!detailDel.classList.contains('confirm')) {
-          detailDel.classList.add('confirm');
-          detailDel.textContent = '削除しますか？';
-          setTimeout(() => {
-            detailDel.classList.remove('confirm');
-            detailDel.textContent = '×';
-          }, 3000);
+        if (pendingDeleteId !== detailTask.id) {
+          armPendingDelete(detailTask.id);
           return;
         }
+        clearPendingDelete();
         detailSaving = true;
         try {
           await api('delete', { taskId: detailTask.id, listId: currentListId });
@@ -703,6 +743,8 @@
           lists = data.lists || [];
           const current = lists.find(l => l.id === currentListId);
           listTitle.textContent = current ? current.title : 'My Tasks';
+          clearPendingDelete();
+          deleteButtons.clear();
           tasksUl.replaceChildren();
           for (const task of data.tasks || []) tasksUl.appendChild(taskRow(task));
           empty.hidden = tasksUl.children.length > 0;
@@ -729,6 +771,7 @@
         addBar.hidden = true;
         editor.hidden = true;
         detail.hidden = true;
+        clearPendingDelete();
         detailTask = null;
         detailOriginal = null;
         gate.hidden = false;
