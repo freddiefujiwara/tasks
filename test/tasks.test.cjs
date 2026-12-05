@@ -6,9 +6,12 @@ const { readFileSync } = require('node:fs');
 const { runInContext, createContext } = require('node:vm');
 
 const pages = [
-  { name: 'production', file: 'index.html', base: '/tasks/', tokenKey: 'tasks:token:v1' },
-  { name: 'staging', file: 'staging/index.html', base: '/tasks/staging/', tokenKey: 'tasks:token:v1:staging' },
+  { name: 'production', file: 'index.html', base: '/tasks/', sessionKey: 'tasks:session:v1' },
+  { name: 'staging', file: 'staging/index.html', base: '/tasks/staging/', sessionKey: 'tasks:session:v1:staging' },
 ];
+const CLIENT_ID = '728154182351-5ribj1diqcp8jpfo3rnqk9rei1aka98t.apps.googleusercontent.com';
+const futureExpiry = () => new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+const storedSession = token => JSON.stringify({ sessionToken: token, expiresAt: futureExpiry() });
 
 class El {
   constructor(tag, id) {
@@ -106,6 +109,13 @@ function loadPage(page, { pathname, storage = {}, fetchHandler } = {}) {
     fetchCalls.push({ url: String(url), options });
     return fetchHandler(String(url), options);
   };
+  const gis = {
+    config: null,
+    button: null,
+    initialize(config) { this.config = config; },
+    renderButton(el, options) { this.button = { el, options }; },
+  };
+  const google = { accounts: { id: gis } };
   const documentElement = new El('html');
   const document = {
     documentElement,
@@ -126,14 +136,18 @@ function loadPage(page, { pathname, storage = {}, fetchHandler } = {}) {
     history,
     fetch,
     URL,
+    google,
     setTimeout: (fn, ms, ...args) => setTimeout(fn, Math.min(ms ?? 0, 5), ...args),
     clearTimeout,
-    window: { addEventListener: (type, fn) => { (windowListeners[type] ||= []).push(fn); } },
+    window: {
+      addEventListener: (type, fn) => { (windowListeners[type] ||= []).push(fn); },
+      google,
+    },
     console,
   });
   const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
   runInContext(script, context);
-  return { byId, store, location, history, fetchCalls, windowListeners };
+  return { byId, store, location, history, fetchCalls, windowListeners, gis };
 }
 
 const tick = () => new Promise(resolve => setTimeout(resolve, 15));
@@ -167,18 +181,27 @@ const sampleTasks = [
 ];
 
 for (const page of pages) {
-  test(`${page.name}: token gate shows first, then the task list`, async () => {
+  test(`${page.name}: sign-in gate shows first, then Google sign-in opens the task list`, async () => {
+    const seen = [];
     const api = async body => {
-      assert.equal(body.token, 'tok-1');
+      seen.push(body);
+      if (body.action === 'auth') {
+        assert.equal(body.idToken, 'id-token-1');
+        return apiOk({ ok: true, sessionToken: 'sess-1', expiresAt: futureExpiry() });
+      }
+      assert.equal(body.token, 'sess-1');
       return apiOk({ ok: true, lists: sampleLists, tasks: sampleTasks });
     };
-    const { byId, store, fetchCalls } = loadPage(page, { fetchHandler: defaultHandler(api) });
+    const { byId, store, gis } = loadPage(page, { fetchHandler: defaultHandler(api) });
     assert.equal(byId['gate'].hidden, false);
     assert.equal(byId['app'].hidden, true);
-    byId['gate-token'].value = 'tok-1';
-    await byId['gate-form'].fire('submit');
+    assert.equal(gis.config.client_id, CLIENT_ID);
+    assert.equal(gis.button.el, byId['google-button']);
+    await gis.config.callback({ credential: 'id-token-1' });
     await tick();
-    assert.equal(store.get(page.tokenKey), 'tok-1');
+    const stored = JSON.parse(store.get(page.sessionKey));
+    assert.equal(stored.sessionToken, 'sess-1');
+    assert.ok(Date.parse(stored.expiresAt) > Date.now());
     assert.equal(byId['gate'].hidden, true);
     assert.equal(byId['app'].hidden, false);
     assert.equal(byId['list-title'].textContent, 'My Tasks');
@@ -187,29 +210,49 @@ for (const page of pages) {
     assert.match(byId['tasks'].children[0].find(el => el.className === 'task-notes').textContent, /メモ1/);
     assert.equal(byId['tasks'].children[0].find(el => el.className === 'task-due').textContent, '12月6日');
     assert.equal(byId['empty'].hidden, true);
-    assert.ok(fetchCalls.some(c => JSON.parse(c.options.body).action === 'list'));
+    assert.ok(seen.some(b => b.action === 'list'));
   });
 
-  test(`${page.name}: a wrong token stays on the gate`, async () => {
+  test(`${page.name}: a rejected sign-in stays on the gate`, async () => {
     const api = async () => apiOk({ ok: false, error: 'unauthorized' });
-    const { byId, store } = loadPage(page, { fetchHandler: defaultHandler(api) });
-    byId['gate-token'].value = 'bad';
-    await byId['gate-form'].fire('submit');
+    const { byId, store, gis } = loadPage(page, { fetchHandler: defaultHandler(api) });
+    await gis.config.callback({ credential: 'id-token-bad' });
+    await tick();
     assert.equal(byId['gate'].hidden, false);
-    assert.equal(store.get(page.tokenKey), undefined);
-    assert.match(byId['gate-status'].textContent, /トークンが違います/);
+    assert.equal(byId['app'].hidden, true);
+    assert.equal(store.get(page.sessionKey), undefined);
+    assert.match(byId['gate-status'].textContent, /拒否しました/);
   });
 
-  test(`${page.name}: a stored token enters directly`, async () => {
-    const api = async () => apiOk({ ok: true, lists: sampleLists, tasks: [] });
+  test(`${page.name}: a stored session enters directly`, async () => {
+    const api = async body => {
+      assert.equal(body.token, 'sess-9');
+      return apiOk({ ok: true, lists: sampleLists, tasks: [] });
+    };
     const { byId } = loadPage(page, {
-      storage: { [page.tokenKey]: 'tok-9' },
+      storage: { [page.sessionKey]: storedSession('sess-9') },
       fetchHandler: defaultHandler(api),
     });
     await tick();
     assert.equal(byId['gate'].hidden, true);
     assert.equal(byId['app'].hidden, false);
     assert.equal(byId['empty'].hidden, false);
+  });
+
+  test(`${page.name}: an expired stored session is dropped and the gate shows`, async () => {
+    const api = async () => apiOk({ ok: true, lists: sampleLists, tasks: [] });
+    const expired = JSON.stringify({
+      sessionToken: 'sess-old',
+      expiresAt: new Date(Date.now() - 1000).toISOString(),
+    });
+    const { byId, store } = loadPage(page, {
+      storage: { [page.sessionKey]: expired },
+      fetchHandler: defaultHandler(api),
+    });
+    await tick();
+    assert.equal(byId['gate'].hidden, false);
+    assert.equal(byId['app'].hidden, true);
+    assert.equal(store.get(page.sessionKey), undefined);
   });
 
   test(`${page.name}: completing a task posts complete and removes the row`, async () => {
@@ -220,7 +263,7 @@ for (const page of pages) {
       return apiOk({ ok: true, task: { ...sampleTasks[0], status: 'completed' } });
     };
     const { byId } = loadPage(page, {
-      storage: { [page.tokenKey]: 'tok' },
+      storage: { [page.sessionKey]: storedSession('sess') },
       fetchHandler: defaultHandler(api),
     });
     await tick();
@@ -244,7 +287,7 @@ for (const page of pages) {
       return apiOk({ ok: true });
     };
     const { byId } = loadPage(page, {
-      storage: { [page.tokenKey]: 'tok' },
+      storage: { [page.sessionKey]: storedSession('sess') },
       fetchHandler: defaultHandler(api),
     });
     await tick();
@@ -272,7 +315,7 @@ for (const page of pages) {
       return apiOk({ ok: true, task: sampleTasks[0] });
     };
     const { byId } = loadPage(page, {
-      storage: { [page.tokenKey]: 'tok' },
+      storage: { [page.sessionKey]: storedSession('sess') },
       fetchHandler: defaultHandler(api),
     });
     await tick();
@@ -297,7 +340,7 @@ for (const page of pages) {
       return apiOk({ ok: true, lists: sampleLists, tasks: [] });
     };
     const { byId, history } = loadPage(page, {
-      storage: { [page.tokenKey]: 'tok' },
+      storage: { [page.sessionKey]: storedSession('sess') },
       fetchHandler: defaultHandler(api),
     });
     await tick();
@@ -322,13 +365,13 @@ for (const page of pages) {
     };
     loadPage(page, {
       pathname: page.base + 'l/list-b',
-      storage: { [page.tokenKey]: 'tok' },
+      storage: { [page.sessionKey]: storedSession('sess') },
       fetchHandler: defaultHandler(api),
     });
     assert.equal(seen[0].listId, 'list-b');
   });
 
-  test(`${page.name}: an unauthorized response returns to the gate`, async () => {
+  test(`${page.name}: an unauthorized response returns to the sign-in gate`, async () => {
     let calls = 0;
     const api = async () => {
       calls++;
@@ -337,14 +380,28 @@ for (const page of pages) {
         : apiOk({ ok: false, error: 'unauthorized' });
     };
     const { byId, store } = loadPage(page, {
-      storage: { [page.tokenKey]: 'tok' },
+      storage: { [page.sessionKey]: storedSession('sess') },
       fetchHandler: defaultHandler(api),
     });
     await tick();
     const check = byId['tasks'].children[0].find(el => el.className === 'check');
     await check.fire('click');
     assert.equal(byId['gate'].hidden, false);
-    assert.equal(store.get(page.tokenKey), undefined);
+    assert.equal(store.get(page.sessionKey), undefined);
+  });
+
+  test(`${page.name}: sign-out clears the session and returns to the gate`, async () => {
+    const api = async () => apiOk({ ok: true, lists: sampleLists, tasks: [] });
+    const { byId, store } = loadPage(page, {
+      storage: { [page.sessionKey]: storedSession('sess') },
+      fetchHandler: defaultHandler(api),
+    });
+    await tick();
+    assert.equal(byId['app'].hidden, false);
+    await byId['sign-out'].fire('click');
+    assert.equal(byId['gate'].hidden, false);
+    assert.equal(byId['app'].hidden, true);
+    assert.equal(store.get(page.sessionKey), undefined);
   });
 
   test(`${page.name}: a newer build shows the update bar`, async () => {
@@ -352,7 +409,7 @@ for (const page of pages) {
     const handler = url => url.includes('script.google.com')
       ? api() : pageHtml('a'.repeat(40));
     const { byId } = loadPage(page, {
-      storage: { [page.tokenKey]: 'tok' },
+      storage: { [page.sessionKey]: storedSession('sess') },
       fetchHandler: handler,
     });
     await new Promise(resolve => setTimeout(resolve, 10));
@@ -371,6 +428,16 @@ test('icon and manifest files are wired in both pages', () => {
   assert.equal(manifest.name, 'タスク');
   const svg = readFileSync('favicon.svg', 'utf8');
   assert.match(svg, /務/);
+});
+
+test('both pages use Google Sign-In and keep no token gate', () => {
+  for (const page of pages) {
+    const html = readFileSync(page.file, 'utf8');
+    assert.match(html, /accounts\.google\.com\/gsi\/client/);
+    assert.match(html, /id="google-button"/);
+    assert.doesNotMatch(html, /gate-token|tasks:token/);
+    assert.match(html, new RegExp(`const sessionKey = '${page.sessionKey}'`));
+  }
 });
 
 test('404.html bounces deep links back into the app', () => {
