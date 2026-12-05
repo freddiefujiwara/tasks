@@ -74,16 +74,7 @@
     }
     #gate h1 { font-size: 20px; margin: 0 0 8px; }
     #gate p { color: var(--muted); font-size: 14px; margin: 0 0 20px; }
-    #gate-form { display: flex; gap: 8px; max-width: 420px; margin: 0 auto; }
-    #gate-token {
-      flex: 1; min-width: 0;
-      background: var(--surface); border: 1px solid var(--border);
-      border-radius: 999px; padding: 10px 16px;
-    }
-    #gate-submit {
-      background: var(--accent); color: #fff; border-radius: 999px;
-      padding: 10px 20px; font-weight: 600;
-    }
+    #google-button { display: flex; justify-content: center; margin: 16px 0 8px; }
     #gate-status { margin-top: 14px; font-size: 14px; min-height: 20px; }
     #gate-status.error { color: var(--error); }
 
@@ -207,6 +198,7 @@
       box-shadow: 0 4px 16px rgba(0, 0, 0, .35);
     }
   </style>
+  <script src="https://accounts.google.com/gsi/client" async defer></script>
 </head>
 <body>
   <div id="update-bar">
@@ -217,11 +209,8 @@
   <section id="gate" class="view">
     <div class="mark">務</div>
     <h1>タスク</h1>
-    <p>続けるにはトークンを入力してください。</p>
-    <form id="gate-form">
-      <input id="gate-token" type="password" autocomplete="off" placeholder="トークン">
-      <button id="gate-submit" type="submit">開く</button>
-    </form>
+    <p>続けるには Google アカウントでサインインしてください。</p>
+    <div id="google-button"></div>
     <div id="gate-status" role="status"></div>
   </section>
 
@@ -232,7 +221,7 @@
       </button>
       <span class="spacer"></span>
       <button id="theme-toggle" class="icon-button" type="button" title="テーマ切り替え">◐</button>
-      <button id="token-change" class="icon-button" type="button" title="トークンを変更">⚿</button>
+      <button id="sign-out" class="icon-button" type="button" title="サインアウト">⎋</button>
     </header>
     <div id="lists-panel" hidden></div>
     <div id="status" role="status"></div>
@@ -262,7 +251,8 @@
     (() => {
       const endpoint = 'https://script.google.com/macros/s/AKfycbxoDVx-jHOuNLfZbZ01ebGKOMpzUHrJFH8OXte_l6HDPM5TJ00R-t96CObME33JHtzjXQ/exec';
       const appBase = '/tasks/';
-      const tokenKey = 'tasks:token:v1';
+      const clientId = '728154182351-5ribj1diqcp8jpfo3rnqk9rei1aka98t.apps.googleusercontent.com';
+      const sessionKey = 'tasks:session:v1';
       const themeKey = 'tasks:theme:v1';
       const appBuild = '__BUILD_SHA__';
       // Restore a bounced deep link (see 404.html): ?/l/<id> -> l/<id>.
@@ -273,8 +263,8 @@
       }
 
       const $ = id => document.getElementById(id);
-      const gate = $('gate'), app = $('app'), gateForm = $('gate-form'),
-        gateToken = $('gate-token'), gateStatus = $('gate-status'),
+      const gate = $('gate'), app = $('app'),
+        googleButton = $('google-button'), gateStatus = $('gate-status'),
         listButton = $('list-button'), listTitle = $('list-title'),
         listsPanel = $('lists-panel'), status = $('status'),
         tasksUl = $('tasks'), empty = $('empty'),
@@ -316,7 +306,24 @@
         if (document.visibilityState === 'visible') checkUpdate();
       });
 
-      let token = localStorage.getItem(tokenKey) || '';
+      // The 30-day session token is kept in localStorage so reopening
+      // the page does not require signing in again (same as /gmail).
+      let sessionToken = '';
+      function saveSession(token, expiresAt) {
+        try { localStorage.setItem(sessionKey, JSON.stringify({ sessionToken: token, expiresAt })); } catch {}
+      }
+      function readStoredSession() {
+        try {
+          const parsed = JSON.parse(localStorage.getItem(sessionKey));
+          if (typeof parsed?.sessionToken !== 'string' || !parsed.sessionToken) return null;
+          if (!parsed.expiresAt || Date.parse(parsed.expiresAt) <= Date.now()) return null;
+          return parsed;
+        } catch { return null; }
+      }
+      function dropStoredSession() {
+        try { localStorage.removeItem(sessionKey); } catch {}
+      }
+
       let lists = [];
       let currentListId = '@default';
       let loadSeq = 0;
@@ -333,13 +340,17 @@
         toastTimer = setTimeout(() => { toast.hidden = true; }, 2500);
       }
 
-      async function api(action, fields = {}) {
+      async function postJson(body) {
         const res = await fetch(endpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-          body: JSON.stringify({ token, action, ...fields }),
+          body: JSON.stringify(body),
         });
-        const data = await res.json();
+        return res.json();
+      }
+
+      async function api(action, fields = {}) {
+        const data = await postJson({ token: sessionToken, action, ...fields });
         if (!data.ok && data.error === 'unauthorized') {
           const err = new Error('unauthorized');
           err.unauthorized = true;
@@ -456,7 +467,7 @@
         } catch (err) {
           li.classList.remove('completing');
           check.textContent = '';
-          if (err.unauthorized) return backToGate();
+          if (err.unauthorized) return backToSignIn('セッションが無効です。再度サインインしてください。');
           showStatus('完了に失敗しました。', true);
         }
       }
@@ -468,7 +479,7 @@
           if (!tasksUl.children.length) empty.hidden = false;
           showToast('削除しました');
         } catch (err) {
-          if (err.unauthorized) return backToGate();
+          if (err.unauthorized) return backToSignIn('セッションが無効です。再度サインインしてください。');
           showStatus('削除に失敗しました。', true);
         }
       }
@@ -488,7 +499,7 @@
           showStatus('');
         } catch (err) {
           if (seq !== loadSeq) return;
-          if (err.unauthorized) return backToGate();
+          if (err.unauthorized) return backToSignIn('セッションが無効です。再度サインインしてください。');
           showStatus('通信に失敗しました。再読み込みしてください。', true);
         }
       }
@@ -501,37 +512,48 @@
         loadTasks();
         checkUpdate();
       }
-      function backToGate() {
-        localStorage.removeItem(tokenKey);
-        token = '';
+      function backToSignIn(message) {
+        dropStoredSession();
+        sessionToken = '';
         app.hidden = true;
         addBar.hidden = true;
         editor.hidden = true;
         gate.hidden = false;
-        gateStatus.textContent = 'トークンが無効です。';
-        gateStatus.classList.add('error');
+        gateStatus.textContent = message || '';
+        gateStatus.classList.toggle('error', Boolean(message));
       }
-      $('token-change').addEventListener('click', backToGate);
+      $('sign-out').addEventListener('click', () => backToSignIn());
 
-      gateForm.addEventListener('submit', async event => {
-        event.preventDefault();
-        const value = gateToken.value.trim();
-        if (!value) return;
-        gateStatus.textContent = '確認中…';
+      async function onGoogleCredential(response) {
+        if (typeof response?.credential !== 'string' || !response.credential) return;
+        gateStatus.textContent = '認証を確認中…';
         gateStatus.classList.remove('error');
-        token = value;
         try {
-          await api('list', { listId: '@default' });
-          localStorage.setItem(tokenKey, token);
+          const issued = await postJson({ action: 'auth', idToken: response.credential });
+          if (issued?.ok !== true || typeof issued.sessionToken !== 'string') {
+            gateStatus.textContent = 'ログインを拒否しました。許可アカウントでサインインしてください。';
+            gateStatus.classList.add('error');
+            return;
+          }
+          sessionToken = issued.sessionToken;
+          saveSession(issued.sessionToken, issued.expiresAt);
           gateStatus.textContent = '';
           enterApp();
-        } catch (err) {
-          token = '';
-          gateStatus.textContent = err.unauthorized
-            ? 'トークンが違います。' : '通信に失敗しました。';
+        } catch {
+          gateStatus.textContent = '通信に失敗しました。';
           gateStatus.classList.add('error');
         }
-      });
+      }
+
+      let googleInitialized = false;
+      function initGoogle() {
+        if (googleInitialized) return;
+        const gis = window.google?.accounts?.id;
+        if (!gis) return;
+        googleInitialized = true;
+        gis.initialize({ client_id: clientId, callback: onGoogleCredential, auto_select: false });
+        gis.renderButton(googleButton, { theme: 'outline', size: 'large', text: 'signin_with', shape: 'pill', locale: 'ja' });
+      }
 
       addOpen.addEventListener('click', () => {
         editor.hidden = false;
@@ -556,13 +578,13 @@
           showToast('追加しました');
           loadTasks();
         } catch (err) {
-          if (err.unauthorized) return backToGate();
+          if (err.unauthorized) return backToSignIn('セッションが無効です。再度サインインしてください。');
           showStatus('追加に失敗しました。', true);
         }
       });
 
       window.addEventListener('popstate', () => {
-        if (!token) return;
+        if (!sessionToken) return;
         const id = routeListId();
         if (id !== currentListId) {
           currentListId = id;
@@ -571,7 +593,15 @@
         }
       });
 
-      if (token) enterApp();
+      const stored = readStoredSession();
+      if (stored) {
+        sessionToken = stored.sessionToken;
+        enterApp();
+      } else {
+        dropStoredSession();
+      }
+      initGoogle();
+      window.addEventListener('load', initGoogle);
     })();
   </script>
 </body>
