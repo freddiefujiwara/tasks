@@ -1028,7 +1028,8 @@ for (const page of pages) {
     });
     await tick();
     assert.equal(env.byId['detail'].hidden, false);
-    assert.equal(env.byId['detail-check'].disabled, true);
+    assert.equal(env.byId['detail-check'].disabled, false);
+    assert.equal(env.byId['detail-check'].getAttribute('aria-label'), '未完了にする');
     assert.equal(seen.filter(body => body.action === 'get').length, 1);
     assert.equal(seen.at(-1).taskId, 'completed-id');
   });
@@ -1042,5 +1043,113 @@ for (const page of pages) {
     assert.equal(env.location.hash, '');
     assert.equal(env.byId['detail'].hidden, true);
     assert.match(env.byId['gate-status'].textContent, /無効か、期限/);
+  });
+}
+
+for (const page of pages) {
+  const root = page.base + 'My%20Tasks';
+  const nested = root + '/-/completed';
+  const finished = { id: 'finished', title: '完了済みの項目', status: 'completed', notes: 'そのままのメモ' };
+  const storage = { [page.sessionKey]: storedSession('sess-completed') };
+  function completedApi(seen, { fail = false, paged = false } = {}) {
+    let done = true;
+    return defaultHandler(body => {
+      seen.push(body);
+      if (body.action === 'completed') {
+        if (paged && !body.pageToken) return apiOk({ ok: true, tasks: [], nextPageToken: 'next' });
+        return apiOk({ ok: true, tasks: done ? [finished] : [], nextPageToken: '' });
+      }
+      if (body.action === 'get') return apiOk({ ok: true, task: finished });
+      if (body.action === 'reopen') {
+        if (fail) return apiOk({ ok: false, error: 'temporary failure' });
+        done = false;
+        return apiOk({ ok: true, task: { ...finished, status: 'needsAction' } });
+      }
+      return apiOk({
+        ok: true, listId: '@default', lists: sampleLists,
+        tasks: done ? sampleTasks : [...sampleTasks, { ...finished, status: 'needsAction' }],
+      });
+    });
+  }
+
+  test(`${page.name}: Completed is initially folded, expands in the same list, and reopens via the checkmark`, async () => {
+    const seen = [];
+    const { byId, location, applyLocation, windowListeners } = loadPage(page, {
+      pathname: root, storage, fetchHandler: completedApi(seen),
+    });
+    await tick();
+    assert.equal(byId['completed-toggle'].getAttribute('aria-expanded'), 'false');
+    assert.equal(byId['completed-panel'].hidden, true);
+    assert.equal(seen.some(body => body.action === 'completed'), false);
+    await byId['completed-toggle'].fire('click');
+    await tick();
+    assert.equal(location.pathname, nested);
+    assert.equal(byId['app'].hidden, false);
+    assert.equal(byId['completed-panel'].hidden, false);
+    assert.equal(byId['completed-toggle'].getAttribute('aria-expanded'), 'true');
+    assert.equal(byId['completed-label'].textContent, '完了（1）');
+    const doneRow = byId['completed-tasks'].children[0];
+    assert.equal(doneRow.classList.contains('completed'), true);
+    const check = doneRow.find(el => el.getAttribute('aria-label') === '未完了にする');
+    assert.equal(check.textContent, '✓');
+    await check.fire('click');
+    await tick();
+    assert.equal(location.pathname, nested);
+    assert.equal(byId['completed-tasks'].children.length, 0);
+    assert.ok(byId['tasks'].children.some(el => el.textContent.includes(finished.title)));
+    assert.equal(seen.filter(body => body.action === 'reopen').length, 1);
+    assert.equal(seen.find(body => body.action === 'reopen').taskId, finished.id);
+    assert.equal(seen.find(body => body.action === 'reopen').listId, '@default');
+    applyLocation(root);
+    await windowListeners.popstate[0]();
+    assert.equal(byId['completed-panel'].hidden, true);
+  });
+
+  test(`${page.name}: the Completed URL loads later result pages without removing active tasks`, async () => {
+    const seen = [];
+    const { byId, location } = loadPage(page, {
+      pathname: nested, storage, fetchHandler: completedApi(seen, { paged: true }),
+    });
+    await tick();
+    assert.equal(location.pathname, nested);
+    assert.equal(byId['tasks'].children.length, 2);
+    assert.equal(byId['completed-more'].hidden, false);
+    assert.equal(byId['completed-tasks'].children.length, 0);
+    await byId['completed-more'].fire('click');
+    assert.equal(seen.filter(body => body.action === 'completed').at(-1).pageToken, 'next');
+    assert.equal(byId['completed-tasks'].children.length, 1);
+    assert.equal(byId['completed-more'].hidden, true);
+  });
+
+  test(`${page.name}: a failed reopen keeps the task checked in Completed and can be retried`, async () => {
+    const seen = [];
+    const { byId } = loadPage(page, { pathname: nested, storage, fetchHandler: completedApi(seen, { fail: true }) });
+    await tick();
+    const doneRow = byId['completed-tasks'].children[0];
+    const check = doneRow.find(el => el.getAttribute('aria-label') === '未完了にする');
+    await check.fire('click');
+    assert.equal(check.textContent, '✓');
+    assert.equal(check.disabled, false);
+    assert.equal(byId['completed-tasks'].children.length, 1);
+    assert.equal(byId['tasks'].children.length, 2);
+    assert.match(byId['completed-status'].textContent, /戻せません/);
+  });
+
+  test(`${page.name}: detail checkmark uncompletes and returns to the expanded Completed list`, async () => {
+    const seen = [];
+    const { byId, location } = loadPage(page, { pathname: nested, storage, fetchHandler: completedApi(seen) });
+    await tick();
+    await byId['completed-tasks'].children[0].find(el => el.className === 'task-main').fire('click');
+    await tick();
+    assert.equal(location.pathname, root + '/' + finished.id);
+    assert.equal(byId['detail-check'].getAttribute('aria-label'), '未完了にする');
+    assert.equal(byId['detail-check'].textContent, '✓');
+    assert.equal(byId['detail-notes'].value, finished.notes);
+    await byId['detail-check'].fire('click');
+    await tick();
+    assert.equal(location.pathname, nested);
+    assert.equal(byId['completed-panel'].hidden, false);
+    assert.equal(seen.filter(body => body.action === 'reopen').length, 1);
+    assert.ok(byId['tasks'].children.some(el => el.textContent.includes(finished.title)));
   });
 }
