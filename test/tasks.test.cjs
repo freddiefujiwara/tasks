@@ -1,0 +1,380 @@
+'use strict';
+
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const { readFileSync } = require('node:fs');
+const { runInContext, createContext } = require('node:vm');
+
+const pages = [
+  { name: 'production', file: 'index.html', base: '/tasks/', tokenKey: 'tasks:token:v1' },
+  { name: 'staging', file: 'staging/index.html', base: '/tasks/staging/', tokenKey: 'tasks:token:v1:staging' },
+];
+
+class El {
+  constructor(tag, id) {
+    this.tagName = String(tag || 'div').toUpperCase();
+    this.id = id || '';
+    this.children = [];
+    this.parent = null;
+    this._text = '';
+    this._classes = new Set();
+    this._listeners = {};
+    this.attributes = {};
+    this.value = '';
+    this.hidden = false;
+    this.disabled = false;
+    this.dataset = {};
+    const self = this;
+    this.classList = {
+      add: (...names) => names.forEach(n => self._classes.add(n)),
+      remove: (...names) => names.forEach(n => self._classes.delete(n)),
+      contains: name => self._classes.has(name),
+      toggle: (name, force) => {
+        const on = force === undefined ? !self._classes.has(name) : !!force;
+        if (on) self._classes.add(name); else self._classes.delete(name);
+        return on;
+      },
+    };
+  }
+  get className() { return [...this._classes].join(' '); }
+  set className(value) { this._classes = new Set(String(value).split(/\s+/).filter(Boolean)); }
+  get textContent() {
+    return this._text + this.children.map(c => c.textContent).join('');
+  }
+  set textContent(value) { this._text = String(value); this.children = []; }
+  setAttribute(name, value) { this.attributes[name] = String(value); }
+  getAttribute(name) { return this.attributes[name] ?? null; }
+  appendChild(child) { child.parent = this; this.children.push(child); return child; }
+  replaceChildren(...nodes) {
+    this.children = [];
+    this._text = '';
+    for (const node of nodes) this.appendChild(node);
+  }
+  remove() {
+    if (this.parent) {
+      this.parent.children = this.parent.children.filter(c => c !== this);
+      this.parent = null;
+    }
+  }
+  addEventListener(type, fn) { (this._listeners[type] ||= []).push(fn); }
+  async fire(type, event = {}) {
+    const ev = { preventDefault() {}, stopPropagation() {}, ...event };
+    for (const fn of this._listeners[type] || []) await fn(ev);
+  }
+  focus() { this.focused = true; }
+  find(pred) {
+    if (pred(this)) return this;
+    for (const child of this.children) {
+      const hit = child.find && child.find(pred);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  findAll(pred, out = []) {
+    if (pred(this)) out.push(this);
+    for (const child of this.children) child.findAll && child.findAll(pred, out);
+    return out;
+  }
+}
+
+function loadPage(page, { pathname, storage = {}, fetchHandler } = {}) {
+  const html = readFileSync(page.file, 'utf8');
+  const byId = {};
+  for (const match of html.matchAll(/<(\w+)[^>]*\bid="([^"]+)"/g)) {
+    byId[match[2]] = new El(match[1], match[2]);
+  }
+  // Initial hidden state from the markup.
+  for (const match of html.matchAll(/<(\w+)[^>]*\bid="([^"]+)"[^>]*\bhidden\b/g)) {
+    byId[match[2]].hidden = true;
+  }
+  const store = new Map(Object.entries(storage));
+  const location = {
+    pathname: pathname || page.base,
+    search: '',
+    hash: '',
+    href: 'https://freddiefujiwara.com' + (pathname || page.base),
+    replacedTo: '',
+    replace(url) { this.replacedTo = url; },
+  };
+  const history = {
+    calls: [],
+    pushState(_state, _title, url) { this.calls.push(['push', url]); if (url) location.pathname = url; },
+    replaceState(_state, _title, url) { this.calls.push(['replace', url]); if (url) location.pathname = url; },
+  };
+  const fetchCalls = [];
+  const fetch = async (url, options = {}) => {
+    fetchCalls.push({ url: String(url), options });
+    return fetchHandler(String(url), options);
+  };
+  const documentElement = new El('html');
+  const document = {
+    documentElement,
+    getElementById: id => byId[id] || null,
+    createElement: tag => new El(tag),
+    addEventListener() {},
+    visibilityState: 'visible',
+  };
+  const windowListeners = {};
+  const context = createContext({
+    document,
+    localStorage: {
+      getItem: key => (store.has(key) ? store.get(key) : null),
+      setItem: (key, value) => store.set(key, String(value)),
+      removeItem: key => store.delete(key),
+    },
+    location,
+    history,
+    fetch,
+    URL,
+    setTimeout: (fn, ms, ...args) => setTimeout(fn, Math.min(ms ?? 0, 5), ...args),
+    clearTimeout,
+    window: { addEventListener: (type, fn) => { (windowListeners[type] ||= []).push(fn); } },
+    console,
+  });
+  const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+  runInContext(script, context);
+  return { byId, store, location, history, fetchCalls, windowListeners };
+}
+
+const tick = () => new Promise(resolve => setTimeout(resolve, 15));
+const apiOk = data => ({
+  ok: true, status: 200,
+  json: async () => data,
+  text: async () => JSON.stringify(data),
+});
+const pageHtml = sha => ({
+  ok: true, status: 200,
+  json: async () => ({}),
+  text: async () => `<script>const appBuild = '${sha}';</` + 'script>',
+});
+
+function defaultHandler(api) {
+  return (url, options) => {
+    if (url.includes('script.google.com')) {
+      const body = JSON.parse(options.body);
+      return api(body);
+    }
+    return pageHtml('0'.repeat(40));
+  };
+}
+const sampleLists = [
+  { id: '@default', title: 'My Tasks' },
+  { id: 'list-b', title: '買い物' },
+];
+const sampleTasks = [
+  { id: 't1', title: '牛乳を買う', notes: 'メモ1\n2行目', status: 'needsAction', due: '2026-12-06T00:00:00.000Z', updated: null },
+  { id: 't2', title: '掃除', notes: '', status: 'needsAction', due: null, updated: null },
+];
+
+for (const page of pages) {
+  test(`${page.name}: token gate shows first, then the task list`, async () => {
+    const api = async body => {
+      assert.equal(body.token, 'tok-1');
+      return apiOk({ ok: true, lists: sampleLists, tasks: sampleTasks });
+    };
+    const { byId, store, fetchCalls } = loadPage(page, { fetchHandler: defaultHandler(api) });
+    assert.equal(byId['gate'].hidden, false);
+    assert.equal(byId['app'].hidden, true);
+    byId['gate-token'].value = 'tok-1';
+    await byId['gate-form'].fire('submit');
+    await tick();
+    assert.equal(store.get(page.tokenKey), 'tok-1');
+    assert.equal(byId['gate'].hidden, true);
+    assert.equal(byId['app'].hidden, false);
+    assert.equal(byId['list-title'].textContent, 'My Tasks');
+    assert.equal(byId['tasks'].children.length, 2);
+    assert.equal(byId['tasks'].children[0].find(el => el.className === 'task-title').textContent, '牛乳を買う');
+    assert.match(byId['tasks'].children[0].find(el => el.className === 'task-notes').textContent, /メモ1/);
+    assert.equal(byId['tasks'].children[0].find(el => el.className === 'task-due').textContent, '12月6日');
+    assert.equal(byId['empty'].hidden, true);
+    assert.ok(fetchCalls.some(c => JSON.parse(c.options.body).action === 'list'));
+  });
+
+  test(`${page.name}: a wrong token stays on the gate`, async () => {
+    const api = async () => apiOk({ ok: false, error: 'unauthorized' });
+    const { byId, store } = loadPage(page, { fetchHandler: defaultHandler(api) });
+    byId['gate-token'].value = 'bad';
+    await byId['gate-form'].fire('submit');
+    assert.equal(byId['gate'].hidden, false);
+    assert.equal(store.get(page.tokenKey), undefined);
+    assert.match(byId['gate-status'].textContent, /トークンが違います/);
+  });
+
+  test(`${page.name}: a stored token enters directly`, async () => {
+    const api = async () => apiOk({ ok: true, lists: sampleLists, tasks: [] });
+    const { byId } = loadPage(page, {
+      storage: { [page.tokenKey]: 'tok-9' },
+      fetchHandler: defaultHandler(api),
+    });
+    await tick();
+    assert.equal(byId['gate'].hidden, true);
+    assert.equal(byId['app'].hidden, false);
+    assert.equal(byId['empty'].hidden, false);
+  });
+
+  test(`${page.name}: completing a task posts complete and removes the row`, async () => {
+    const seen = [];
+    const api = async body => {
+      seen.push(body);
+      if (body.action === 'list') return apiOk({ ok: true, lists: sampleLists, tasks: sampleTasks });
+      return apiOk({ ok: true, task: { ...sampleTasks[0], status: 'completed' } });
+    };
+    const { byId } = loadPage(page, {
+      storage: { [page.tokenKey]: 'tok' },
+      fetchHandler: defaultHandler(api),
+    });
+    await tick();
+    const row = byId['tasks'].children[0];
+    const check = row.find(el => el.className === 'check');
+    await check.fire('click');
+    const call = seen.find(b => b.action === 'complete');
+    assert.deepEqual(
+      { taskId: call.taskId, listId: call.listId },
+      { taskId: 't1', listId: '@default' });
+    await new Promise(resolve => setTimeout(resolve, 30));
+    assert.equal(byId['tasks'].children.length, 1);
+    assert.equal(byId['toast'].textContent, '完了しました');
+  });
+
+  test(`${page.name}: delete needs a confirming second tap`, async () => {
+    const seen = [];
+    const api = async body => {
+      seen.push(body);
+      if (body.action === 'list') return apiOk({ ok: true, lists: sampleLists, tasks: sampleTasks });
+      return apiOk({ ok: true });
+    };
+    const { byId } = loadPage(page, {
+      storage: { [page.tokenKey]: 'tok' },
+      fetchHandler: defaultHandler(api),
+    });
+    await tick();
+    const row = byId['tasks'].children[1];
+    const del = row.find(el => el.classList.contains('del'));
+    await del.fire('click');
+    assert.equal(seen.some(b => b.action === 'delete'), false);
+    assert.equal(del.textContent, '削除しますか？');
+    await del.fire('click');
+    await tick();
+    const call = seen.find(b => b.action === 'delete');
+    assert.equal(call.taskId, 't2');
+    assert.equal(byId['tasks'].children.length, 1);
+  });
+
+  test(`${page.name}: adding a task posts add and reloads the list`, async () => {
+    const seen = [];
+    let listsServed = 0;
+    const api = async body => {
+      seen.push(body);
+      if (body.action === 'list') {
+        listsServed++;
+        return apiOk({ ok: true, lists: sampleLists, tasks: listsServed > 1 ? sampleTasks : [] });
+      }
+      return apiOk({ ok: true, task: sampleTasks[0] });
+    };
+    const { byId } = loadPage(page, {
+      storage: { [page.tokenKey]: 'tok' },
+      fetchHandler: defaultHandler(api),
+    });
+    await tick();
+    await byId['add-open'].fire('click');
+    assert.equal(byId['editor'].hidden, false);
+    byId['editor-title'].value = '牛乳を買う';
+    byId['editor-notes'].value = 'メモ1';
+    await byId['editor'].fire('submit');
+    await tick();
+    const call = seen.find(b => b.action === 'add');
+    assert.deepEqual(
+      { title: call.title, notes: call.notes, listId: call.listId },
+      { title: '牛乳を買う', notes: 'メモ1', listId: '@default' });
+    assert.equal(byId['editor'].hidden, true);
+    assert.equal(byId['tasks'].children.length, 2);
+  });
+
+  test(`${page.name}: switching lists reloads and pushes the route`, async () => {
+    const seen = [];
+    const api = async body => {
+      seen.push(body);
+      return apiOk({ ok: true, lists: sampleLists, tasks: [] });
+    };
+    const { byId, history } = loadPage(page, {
+      storage: { [page.tokenKey]: 'tok' },
+      fetchHandler: defaultHandler(api),
+    });
+    await tick();
+    await byId['list-button'].fire('click');
+    assert.equal(byId['lists-panel'].hidden, false);
+    const items = byId['lists-panel'].findAll(el => el.classList.contains('list-item'));
+    assert.equal(items.length, 2);
+    await items[1].fire('click');
+    await tick();
+    const listCalls = seen.filter(b => b.action === 'list');
+    assert.equal(listCalls[listCalls.length - 1].listId, 'list-b');
+    assert.deepEqual(history.calls[history.calls.length - 1],
+      ['push', page.base + 'l/list-b']);
+    assert.equal(byId['list-title'].textContent, '買い物');
+  });
+
+  test(`${page.name}: a deep link selects its list`, async () => {
+    const seen = [];
+    const api = async body => {
+      seen.push(body);
+      return apiOk({ ok: true, lists: sampleLists, tasks: [] });
+    };
+    loadPage(page, {
+      pathname: page.base + 'l/list-b',
+      storage: { [page.tokenKey]: 'tok' },
+      fetchHandler: defaultHandler(api),
+    });
+    assert.equal(seen[0].listId, 'list-b');
+  });
+
+  test(`${page.name}: an unauthorized response returns to the gate`, async () => {
+    let calls = 0;
+    const api = async () => {
+      calls++;
+      return calls === 1
+        ? apiOk({ ok: true, lists: sampleLists, tasks: sampleTasks })
+        : apiOk({ ok: false, error: 'unauthorized' });
+    };
+    const { byId, store } = loadPage(page, {
+      storage: { [page.tokenKey]: 'tok' },
+      fetchHandler: defaultHandler(api),
+    });
+    await tick();
+    const check = byId['tasks'].children[0].find(el => el.className === 'check');
+    await check.fire('click');
+    assert.equal(byId['gate'].hidden, false);
+    assert.equal(store.get(page.tokenKey), undefined);
+  });
+
+  test(`${page.name}: a newer build shows the update bar`, async () => {
+    const api = async () => apiOk({ ok: true, lists: sampleLists, tasks: [] });
+    const handler = url => url.includes('script.google.com')
+      ? api() : pageHtml('a'.repeat(40));
+    const { byId } = loadPage(page, {
+      storage: { [page.tokenKey]: 'tok' },
+      fetchHandler: handler,
+    });
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(byId['update-bar'].classList.contains('show'), true);
+  });
+}
+
+test('icon and manifest files are wired in both pages', () => {
+  for (const page of pages) {
+    const html = readFileSync(page.file, 'utf8');
+    assert.match(html, new RegExp(`href="${page.base}manifest\\.webmanifest"`));
+    assert.match(html, new RegExp(`href="${page.base}icon-180\\.png"`));
+    assert.match(html, /const appBuild = '__BUILD_SHA__'/);
+  }
+  const manifest = JSON.parse(readFileSync('manifest.webmanifest', 'utf8'));
+  assert.equal(manifest.name, 'タスク');
+  const svg = readFileSync('favicon.svg', 'utf8');
+  assert.match(svg, /務/);
+});
+
+test('404.html bounces deep links back into the app', () => {
+  const html = readFileSync('404.html', 'utf8');
+  assert.match(html, /['"]\?\/['"]/);
+  assert.match(html, /staging/);
+});

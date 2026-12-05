@@ -1,0 +1,18 @@
+# tasks
+
+tasks-gas のフロントエンド。Google Tasks をスマホ向け Web UI で読み書きする、ビルド不要の静的ページ（index.html 単体）。
+
+- 本番: https://freddiefujiwara.com/tasks/
+- ステージング: https://freddiefujiwara.com/tasks/staging/
+- 認証は tasks-gas の API_TOKEN。初回にトークンを入力し、この端末の localStorage にだけ保存する（本番／ステージングでキーは別）
+- リスト切替はパス形式の URL（/tasks/l/<listId>）で表す。404.html が深リンクをアプリに戻す
+- 新しい版の配信は /asset と同じ仕組み（ビルドIDをページに埋め込み、再取得して差分があれば更新バナーを出す）
+- 色は /asset のパレット（既定はダーク、端末の設定としてライトに切替可）
+
+## 開発
+
+```sh
+node --test test/tasks.test.cjs   # 単体テスト（DOMスタブ）
+```
+
+デプロイは GitHub Pages（pages.yml）。main への push でテスト後に公開される。

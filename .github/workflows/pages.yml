@@ -1,0 +1,58 @@
+name: Deploy pages
+on:
+  push:
+    branches: [main]
+    paths:
+      - index.html
+      - staging/index.html
+      - 404.html
+      - .github/workflows/pages.yml
+      - test/tasks.test.cjs
+      - favicon.svg
+      - icon-180.png
+      - icon-192.png
+      - icon-512.png
+      - icon-maskable-512.png
+      - manifest.webmanifest
+  workflow_dispatch:
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: github-pages
+  cancel-in-progress: false
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.publish.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test the pages
+        run: node --test test/tasks.test.cjs
+      - uses: actions/configure-pages@v5
+      - name: Stage the production page
+        run: |
+          install -D index.html _site/index.html
+          install -D 404.html _site/404.html
+      - name: Stage the staging page
+        run: install -D staging/index.html _site/staging/index.html
+      - name: Stage the icon files for both pages
+        run: |
+          for f in favicon.svg icon-180.png icon-192.png icon-512.png icon-maskable-512.png manifest.webmanifest; do
+            install -D "$f" "_site/$f"
+            install -D "$f" "_site/staging/$f"
+          done
+      - name: Stamp the build id into the pages
+        run: |
+          sed -i "s/__BUILD_SHA__/${GITHUB_SHA}/g" _site/index.html _site/staging/index.html
+          grep -q "${GITHUB_SHA}" _site/index.html
+          grep -q "${GITHUB_SHA}" _site/staging/index.html
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+      - uses: actions/deploy-pages@v4
+        id: publish

@@ -1,0 +1,578 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#3b6ea5">
+  <title>タスク ステージング｜藤原史和</title>
+  <link rel="icon" type="image/svg+xml" href="/tasks/staging/favicon.svg">
+  <link rel="manifest" href="/tasks/staging/manifest.webmanifest">
+  <link rel="apple-touch-icon" href="/tasks/staging/icon-180.png">
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b1120;
+      --text: #e5e7eb;
+      --muted: #94a3b8;
+      --surface: #111827;
+      --surface-elevated: #1f2937;
+      --border: #334155;
+      --primary: #3b82f6;
+      --link: #58a6ff;
+      --error: #fca5a5;
+      --accent: #3b6ea5;
+      --accent-soft: rgba(59, 110, 165, .25);
+      font-family: Inter, "Hiragino Kaku Gothic ProN", "Hiragino Sans", sans-serif;
+    }
+    :root[data-theme="light"] {
+      color-scheme: light;
+      --bg: #f8fafc;
+      --text: #1f2937;
+      --muted: #64748b;
+      --surface: #ffffff;
+      --surface-elevated: #f8fafc;
+      --border: #e2e8f0;
+      --primary: #2563eb;
+      --link: #0066cc;
+      --error: #b91c1c;
+      --accent: #3b6ea5;
+      --accent-soft: rgba(59, 110, 165, .12);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      -webkit-font-smoothing: antialiased;
+    }
+    button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; }
+    input, textarea { font: inherit; color: var(--text); }
+
+    #update-bar {
+      display: none;
+      align-items: center;
+      gap: 12px;
+      padding: 10px 16px;
+      background: var(--surface-elevated);
+      border-bottom: 1px solid var(--border);
+      font-size: 14px;
+    }
+    #update-bar.show { display: flex; }
+    #update-apply { color: var(--link); font-weight: 600; padding: 4px 8px; }
+
+    .view { max-width: 640px; margin: 0 auto; padding: 0 16px 120px; }
+    [hidden] { display: none !important; }
+
+    /* Token gate */
+    #gate { padding-top: 15vh; text-align: center; }
+    #gate .mark {
+      width: 72px; height: 72px; margin: 0 auto 16px;
+      border-radius: 18px; background: var(--accent);
+      display: grid; place-items: center;
+      color: #fff; font-size: 36px;
+      font-family: "Hiragino Mincho ProN", "Yu Mincho", serif;
+    }
+    #gate h1 { font-size: 20px; margin: 0 0 8px; }
+    #gate p { color: var(--muted); font-size: 14px; margin: 0 0 20px; }
+    #gate-form { display: flex; gap: 8px; max-width: 420px; margin: 0 auto; }
+    #gate-token {
+      flex: 1; min-width: 0;
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 999px; padding: 10px 16px;
+    }
+    #gate-submit {
+      background: var(--accent); color: #fff; border-radius: 999px;
+      padding: 10px 20px; font-weight: 600;
+    }
+    #gate-status { margin-top: 14px; font-size: 14px; min-height: 20px; }
+    #gate-status.error { color: var(--error); }
+
+    /* App bar */
+    header {
+      position: sticky; top: 0; z-index: 5;
+      background: var(--bg);
+      display: flex; align-items: center; gap: 4px;
+      padding: 10px 4px;
+    }
+    #list-button {
+      display: flex; align-items: center; gap: 6px;
+      font-size: 20px; font-weight: 600;
+      padding: 6px 8px; border-radius: 8px;
+      max-width: 70%;
+    }
+    #list-button .caret { color: var(--muted); font-size: 14px; }
+    #list-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    header .spacer { flex: 1; }
+    .icon-button {
+      width: 40px; height: 40px; border-radius: 50%;
+      display: grid; place-items: center;
+      color: var(--muted); font-size: 18px;
+    }
+    .icon-button:active { background: var(--surface-elevated); }
+
+    #lists-panel {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 12px; padding: 6px; margin-bottom: 8px;
+    }
+    .list-item {
+      display: block; width: 100%; text-align: left;
+      padding: 10px 12px; border-radius: 8px; font-size: 15px;
+    }
+    .list-item.current { background: var(--accent-soft); font-weight: 600; }
+
+    #status { font-size: 14px; color: var(--muted); min-height: 20px; padding: 4px 8px; }
+    #status.error { color: var(--error); }
+
+    /* Task rows (Google Tasks mobile look) */
+    #tasks { list-style: none; margin: 0; padding: 0; }
+    .task {
+      display: flex; align-items: flex-start; gap: 12px;
+      padding: 12px 8px;
+      border-bottom: 1px solid var(--border);
+    }
+    .task .check {
+      flex: none; width: 26px; height: 26px; margin-top: 1px;
+      border: 2px solid var(--muted); border-radius: 50%;
+      display: grid; place-items: center;
+      color: #fff; font-size: 15px; line-height: 1;
+    }
+    .task.completing .check { background: var(--accent); border-color: var(--accent); }
+    .task.completing .task-title { color: var(--muted); text-decoration: line-through; }
+    .task.removing { opacity: .35; }
+    .task-main { flex: 1; min-width: 0; }
+    .task-title { font-size: 16px; overflow-wrap: anywhere; }
+    .task-notes {
+      color: var(--muted); font-size: 13px; margin-top: 2px;
+      display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+      overflow: hidden; white-space: pre-wrap; overflow-wrap: anywhere;
+    }
+    .task-due {
+      display: inline-block; margin-top: 6px;
+      border: 1px solid var(--border); border-radius: 999px;
+      padding: 2px 10px; font-size: 12px; color: var(--muted);
+    }
+    .task .del {
+      flex: none; color: var(--muted); font-size: 18px;
+      width: 32px; height: 32px; border-radius: 50%;
+      display: grid; place-items: center;
+    }
+    .task .del.confirm { width: auto; border-radius: 999px; padding: 0 10px; font-size: 13px; color: var(--error); border: 1px solid var(--error); height: 30px; }
+
+    #empty { text-align: center; color: var(--muted); padding: 64px 0; }
+    #empty .big-check {
+      width: 84px; height: 84px; margin: 0 auto 14px;
+      border: 3px solid var(--border); border-radius: 50%;
+      display: grid; place-items: center; font-size: 38px; color: var(--muted);
+    }
+
+    /* Add bar + editor */
+    #add-bar {
+      position: fixed; left: 0; right: 0; bottom: 0; z-index: 6;
+      display: flex; justify-content: center;
+      padding: 12px 16px calc(12px + env(safe-area-inset-bottom));
+      background: linear-gradient(transparent, var(--bg) 40%);
+    }
+    #add-open {
+      background: var(--surface-elevated); color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 999px; padding: 12px 26px;
+      font-size: 15px; font-weight: 600;
+      box-shadow: 0 4px 16px rgba(0, 0, 0, .35);
+    }
+    #add-open .plus { color: var(--link); margin-right: 6px; }
+    #editor {
+      position: fixed; left: 0; right: 0; bottom: 0; z-index: 7;
+      background: var(--surface); border-top: 1px solid var(--border);
+      border-radius: 16px 16px 0 0;
+      padding: 16px 16px calc(16px + env(safe-area-inset-bottom));
+      max-width: 640px; margin: 0 auto;
+    }
+    #editor-title, #editor-notes {
+      width: 100%; background: var(--surface-elevated);
+      border: 1px solid var(--border); border-radius: 10px;
+      padding: 10px 12px; margin-bottom: 10px;
+    }
+    #editor-notes { min-height: 64px; resize: vertical; }
+    .editor-actions { display: flex; justify-content: flex-end; gap: 8px; }
+    .editor-actions button { border-radius: 999px; padding: 8px 18px; }
+    #editor-add { background: var(--accent); color: #fff; font-weight: 600; }
+    #editor-cancel { color: var(--muted); }
+
+    #toast {
+      position: fixed; left: 50%; transform: translateX(-50%);
+      bottom: calc(84px + env(safe-area-inset-bottom)); z-index: 8;
+      background: var(--surface-elevated); color: var(--text);
+      border: 1px solid var(--border); border-radius: 999px;
+      padding: 8px 18px; font-size: 14px;
+      box-shadow: 0 4px 16px rgba(0, 0, 0, .35);
+    }
+  </style>
+</head>
+<body>
+  <div id="update-bar">
+    <span>新しい版があります</span>
+    <button id="update-apply" type="button">更新</button>
+  </div>
+
+  <section id="gate" class="view">
+    <div class="mark">務</div>
+    <h1>タスク</h1>
+    <p>続けるにはトークンを入力してください。</p>
+    <form id="gate-form">
+      <input id="gate-token" type="password" autocomplete="off" placeholder="トークン">
+      <button id="gate-submit" type="submit">開く</button>
+    </form>
+    <div id="gate-status" role="status"></div>
+  </section>
+
+  <section id="app" class="view" hidden>
+    <header>
+      <button id="list-button" type="button">
+        <span id="list-title">My Tasks</span><span class="caret">▾</span>
+      </button>
+      <span class="spacer"></span>
+      <button id="theme-toggle" class="icon-button" type="button" title="テーマ切り替え">◐</button>
+      <button id="token-change" class="icon-button" type="button" title="トークンを変更">⚿</button>
+    </header>
+    <div id="lists-panel" hidden></div>
+    <div id="status" role="status"></div>
+    <ul id="tasks"></ul>
+    <div id="empty" hidden>
+      <div class="big-check">✓</div>
+      <div>タスクはありません</div>
+    </div>
+  </section>
+
+  <div id="add-bar" hidden>
+    <button id="add-open" type="button"><span class="plus">＋</span>新しいタスク</button>
+  </div>
+
+  <form id="editor" hidden>
+    <input id="editor-title" type="text" placeholder="タスクのタイトル" autocomplete="off">
+    <textarea id="editor-notes" placeholder="メモ（任意）"></textarea>
+    <div class="editor-actions">
+      <button id="editor-cancel" type="button">キャンセル</button>
+      <button id="editor-add" type="submit">追加</button>
+    </div>
+  </form>
+
+  <div id="toast" hidden></div>
+
+  <script>
+    (() => {
+      const endpoint = 'https://script.google.com/macros/s/AKfycbxexIDPAXPtny9KaXJyzqZUPgCJmZJSmRsz4il80SPaRwz7XnWRgScN2GPBuhnLiEaC-Q/exec';
+      const appBase = '/tasks/staging/';
+      const tokenKey = 'tasks:token:v1:staging';
+      const themeKey = 'tasks:theme:v1';
+      const appBuild = '__BUILD_SHA__';
+      // Restore a bounced deep link (see 404.html): ?/l/<id> -> l/<id>.
+      if (location.search.startsWith('?/')) {
+        const decoded = location.search.slice(2).split('&')
+          .map(part => part.replace(/~and~/g, '&')).join('?');
+        history.replaceState({}, '', appBase + decoded + location.hash);
+      }
+
+      const $ = id => document.getElementById(id);
+      const gate = $('gate'), app = $('app'), gateForm = $('gate-form'),
+        gateToken = $('gate-token'), gateStatus = $('gate-status'),
+        listButton = $('list-button'), listTitle = $('list-title'),
+        listsPanel = $('lists-panel'), status = $('status'),
+        tasksUl = $('tasks'), empty = $('empty'),
+        addBar = $('add-bar'), addOpen = $('add-open'),
+        editor = $('editor'), editorTitle = $('editor-title'),
+        editorNotes = $('editor-notes'), toast = $('toast');
+
+      // Theme: stored preference wins, otherwise dark (same as /asset).
+      const storedTheme = localStorage.getItem(themeKey);
+      if (storedTheme === 'light' || storedTheme === 'dark') {
+        document.documentElement.dataset.theme = storedTheme;
+      }
+      $('theme-toggle').addEventListener('click', () => {
+        const next = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
+        document.documentElement.dataset.theme = next;
+        localStorage.setItem(themeKey, next);
+      });
+
+      // Update banner: same mechanism as /asset and /gmail.
+      let updateCheckedAt = 0;
+      async function checkUpdate() {
+        const now = Date.now();
+        if (now - updateCheckedAt < 5 * 60 * 1000) return;
+        updateCheckedAt = now;
+        try {
+          const res = await fetch(location.pathname, { cache: 'no-store' });
+          if (!res.ok) return;
+          const text = await res.text();
+          const match = text.match(/const appBuild = '([0-9a-f]{40})'/);
+          if (match && match[1] !== appBuild) $('update-bar').classList.add('show');
+        } catch { /* offline etc: stay silent */ }
+      }
+      $('update-apply').addEventListener('click', () => {
+        const url = new URL(location.href);
+        url.searchParams.set('v', String(Date.now()));
+        location.replace(url.toString());
+      });
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') checkUpdate();
+      });
+
+      let token = localStorage.getItem(tokenKey) || '';
+      let lists = [];
+      let currentListId = '@default';
+      let loadSeq = 0;
+
+      function showStatus(text, isError) {
+        status.textContent = text || '';
+        status.classList.toggle('error', !!isError);
+      }
+      let toastTimer = 0;
+      function showToast(text) {
+        toast.textContent = text;
+        toast.hidden = false;
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => { toast.hidden = true; }, 2500);
+      }
+
+      async function api(action, fields = {}) {
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({ token, action, ...fields }),
+        });
+        const data = await res.json();
+        if (!data.ok && data.error === 'unauthorized') {
+          const err = new Error('unauthorized');
+          err.unauthorized = true;
+          throw err;
+        }
+        if (!data.ok) throw new Error(data.error || 'request failed');
+        return data;
+      }
+
+      function routeListId() {
+        const rest = location.pathname.startsWith(appBase)
+          ? location.pathname.slice(appBase.length) : '';
+        const parts = rest.split('/').filter(Boolean).map(decodeURIComponent);
+        return parts[0] === 'l' && parts[1] ? parts[1] : '@default';
+      }
+      function setRoute(listId) {
+        const path = listId === '@default'
+          ? appBase : appBase + 'l/' + encodeURIComponent(listId);
+        if (location.pathname !== path) history.pushState({}, '', path);
+      }
+
+      function renderLists() {
+        listsPanel.replaceChildren();
+        for (const list of lists) {
+          const item = document.createElement('button');
+          item.type = 'button';
+          item.className = 'list-item' + (list.id === currentListId ? ' current' : '');
+          item.textContent = list.title;
+          item.addEventListener('click', () => {
+            listsPanel.hidden = true;
+            if (list.id !== currentListId) {
+              currentListId = list.id;
+              setRoute(list.id);
+              loadTasks();
+            }
+          });
+          listsPanel.appendChild(item);
+        }
+      }
+      listButton.addEventListener('click', () => {
+        listsPanel.hidden = !listsPanel.hidden;
+        if (!listsPanel.hidden) renderLists();
+      });
+
+      function dueLabel(due) {
+        if (!due) return '';
+        const d = new Date(due);
+        if (Number.isNaN(d.getTime())) return '';
+        return (d.getMonth() + 1) + '月' + d.getDate() + '日';
+      }
+
+      function taskRow(task) {
+        const li = document.createElement('li');
+        li.className = 'task';
+        const check = document.createElement('button');
+        check.type = 'button';
+        check.className = 'check';
+        check.setAttribute('aria-label', '完了にする');
+        const main = document.createElement('div');
+        main.className = 'task-main';
+        const title = document.createElement('div');
+        title.className = 'task-title';
+        title.textContent = task.title || '(無題)';
+        main.appendChild(title);
+        if (task.notes) {
+          const notes = document.createElement('div');
+          notes.className = 'task-notes';
+          notes.textContent = task.notes;
+          main.appendChild(notes);
+        }
+        const due = dueLabel(task.due);
+        if (due) {
+          const chip = document.createElement('span');
+          chip.className = 'task-due';
+          chip.textContent = due;
+          main.appendChild(chip);
+        }
+        const del = document.createElement('button');
+        del.type = 'button';
+        del.className = 'del';
+        del.textContent = '×';
+        del.setAttribute('aria-label', '削除');
+        del.addEventListener('click', () => {
+          if (!del.classList.contains('confirm')) {
+            del.classList.add('confirm');
+            del.textContent = '削除しますか？';
+            setTimeout(() => {
+              del.classList.remove('confirm');
+              del.textContent = '×';
+            }, 3000);
+            return;
+          }
+          removeTask(task, li);
+        });
+        check.addEventListener('click', () => completeTask(task, li, check));
+        li.appendChild(check);
+        li.appendChild(main);
+        li.appendChild(del);
+        return li;
+      }
+
+      async function completeTask(task, li, check) {
+        if (li.classList.contains('completing')) return;
+        li.classList.add('completing');
+        check.textContent = '✓';
+        try {
+          await api('complete', { taskId: task.id, listId: currentListId });
+          li.classList.add('removing');
+          setTimeout(() => {
+            li.remove();
+            if (!tasksUl.children.length) empty.hidden = false;
+          }, 250);
+          showToast('完了しました');
+        } catch (err) {
+          li.classList.remove('completing');
+          check.textContent = '';
+          if (err.unauthorized) return backToGate();
+          showStatus('完了に失敗しました。', true);
+        }
+      }
+
+      async function removeTask(task, li) {
+        try {
+          await api('delete', { taskId: task.id, listId: currentListId });
+          li.remove();
+          if (!tasksUl.children.length) empty.hidden = false;
+          showToast('削除しました');
+        } catch (err) {
+          if (err.unauthorized) return backToGate();
+          showStatus('削除に失敗しました。', true);
+        }
+      }
+
+      async function loadTasks() {
+        const seq = ++loadSeq;
+        showStatus('読み込み中…');
+        try {
+          const data = await api('list', { listId: currentListId });
+          if (seq !== loadSeq) return;
+          lists = data.lists || [];
+          const current = lists.find(l => l.id === currentListId);
+          listTitle.textContent = current ? current.title : 'My Tasks';
+          tasksUl.replaceChildren();
+          for (const task of data.tasks || []) tasksUl.appendChild(taskRow(task));
+          empty.hidden = tasksUl.children.length > 0;
+          showStatus('');
+        } catch (err) {
+          if (seq !== loadSeq) return;
+          if (err.unauthorized) return backToGate();
+          showStatus('通信に失敗しました。再読み込みしてください。', true);
+        }
+      }
+
+      function enterApp() {
+        gate.hidden = true;
+        app.hidden = false;
+        addBar.hidden = false;
+        currentListId = routeListId();
+        loadTasks();
+        checkUpdate();
+      }
+      function backToGate() {
+        localStorage.removeItem(tokenKey);
+        token = '';
+        app.hidden = true;
+        addBar.hidden = true;
+        editor.hidden = true;
+        gate.hidden = false;
+        gateStatus.textContent = 'トークンが無効です。';
+        gateStatus.classList.add('error');
+      }
+      $('token-change').addEventListener('click', backToGate);
+
+      gateForm.addEventListener('submit', async event => {
+        event.preventDefault();
+        const value = gateToken.value.trim();
+        if (!value) return;
+        gateStatus.textContent = '確認中…';
+        gateStatus.classList.remove('error');
+        token = value;
+        try {
+          await api('list', { listId: '@default' });
+          localStorage.setItem(tokenKey, token);
+          gateStatus.textContent = '';
+          enterApp();
+        } catch (err) {
+          token = '';
+          gateStatus.textContent = err.unauthorized
+            ? 'トークンが違います。' : '通信に失敗しました。';
+          gateStatus.classList.add('error');
+        }
+      });
+
+      addOpen.addEventListener('click', () => {
+        editor.hidden = false;
+        addBar.hidden = true;
+        editorTitle.focus();
+      });
+      $('editor-cancel').addEventListener('click', () => {
+        editor.hidden = true;
+        addBar.hidden = false;
+      });
+      editor.addEventListener('submit', async event => {
+        event.preventDefault();
+        const title = editorTitle.value.trim();
+        if (!title) return;
+        const notes = editorNotes.value.trim();
+        try {
+          await api('add', { title, ...(notes ? { notes } : {}), listId: currentListId });
+          editorTitle.value = '';
+          editorNotes.value = '';
+          editor.hidden = true;
+          addBar.hidden = false;
+          showToast('追加しました');
+          loadTasks();
+        } catch (err) {
+          if (err.unauthorized) return backToGate();
+          showStatus('追加に失敗しました。', true);
+        }
+      });
+
+      window.addEventListener('popstate', () => {
+        if (!token) return;
+        const id = routeListId();
+        if (id !== currentListId) {
+          currentListId = id;
+          listsPanel.hidden = true;
+          loadTasks();
+        }
+      });
+
+      if (token) enterApp();
+    })();
+  </script>
+</body>
+</html>

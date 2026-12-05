@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <title>タスク｜藤原史和</title>
+  <link rel="icon" type="image/svg+xml" href="/tasks/favicon.svg">
+  <script>
+    // spa-github-pages style bounce: /tasks/<rest> -> /tasks/?/<rest>
+    // (the staging path keeps its extra segment).
+    (() => {
+      const segments = location.pathname.split('/').filter(Boolean);
+      const isStaging = segments[1] === 'staging';
+      const keep = isStaging ? 2 : 1;
+      const base = '/' + segments.slice(0, keep).join('/') + '/';
+      const rest = segments.slice(keep).join('/');
+      const query = location.search ? '&' + location.search.slice(1).replace(/&/g, '~and~') : '';
+      location.replace(base + '?/' + rest.replace(/&/g, '~and~') + query + location.hash);
+    })();
+  </script>
+</head>
+<body></body>
+</html>
