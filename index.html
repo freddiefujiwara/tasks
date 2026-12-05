@@ -164,6 +164,18 @@
       padding: 12px 16px calc(12px + env(safe-area-inset-bottom));
       background: linear-gradient(transparent, var(--bg) 40%);
     }
+    #completed-section { margin-top: 14px; border-top: 1px solid var(--border); }
+    #completed-toggle, #completed-more {
+      width: 100%; text-align: left; padding: 12px 16px; color: var(--muted);
+      background: none; border: 0; font: inherit; cursor: pointer;
+    }
+    #completed-toggle .caret { display: inline-block; margin-right: 6px; }
+    #completed-toggle[aria-expanded="true"] .caret { transform: rotate(180deg); }
+    #completed-tasks { list-style: none; margin: 0; padding: 0; }
+    .task.completed .task-title { color: var(--muted); text-decoration: line-through; }
+    .task.completed .check { color: var(--link); }
+    #completed-status { padding: 0 16px; color: var(--muted); }
+    #completed-status.error { color: var(--error); }
     #add-open {
       background: var(--surface-elevated); color: var(--text);
       border: 1px solid var(--border);
@@ -281,6 +293,16 @@
       <div class="big-check">✓</div>
       <div>タスクはありません</div>
     </div>
+    <section id="completed-section">
+      <button id="completed-toggle" type="button" aria-expanded="false" aria-controls="completed-panel">
+        <span class="caret" aria-hidden="true">▾</span><span id="completed-label">完了</span>
+      </button>
+      <div id="completed-panel" hidden>
+        <div id="completed-status" role="status"></div>
+        <ul id="completed-tasks"></ul>
+        <button id="completed-more" type="button" hidden>さらに表示</button>
+      </div>
+    </section>
   </section>
 
   <section id="share" class="view" hidden>
@@ -375,7 +397,10 @@
         detailStatus = $('detail-status'), detailCheck = $('detail-check'),
         detailDel = $('detail-del'),
         sharePanel = $('share'), shareUrl = $('share-url'),
-        shareStatus = $('share-status');
+        shareStatus = $('share-status'),
+        completedToggle = $('completed-toggle'), completedLabel = $('completed-label'),
+        completedPanel = $('completed-panel'), completedStatus = $('completed-status'),
+        completedUl = $('completed-tasks'), completedMore = $('completed-more');
 
       // Theme: stored preference wins, otherwise dark (same as /asset).
       const storedTheme = localStorage.getItem(themeKey);
@@ -447,6 +472,10 @@
       let visibleTasks = [];
       let activeRoute = null;
       let loadSeq = 0;
+      let completedSeq = 0;
+      let completedTasks = [];
+      let completedNext = '';
+      let completedBusy = false;
 
       function showStatus(text, isError) {
         status.textContent = text || '';
@@ -505,6 +534,7 @@
           if (tail.length === 1) return { ...route, taskId: tail[0], view: 'detail' };
           if (tail[0] !== '-') return null;
           if (tail[1] === 'new' && tail.length === 2) return { ...route, view: 'new' };
+          if (tail[1] === 'completed' && tail.length === 2) return { ...route, view: 'completed' };
           if (tail[1] === 'share' && tail.length <= 3) return { ...route, taskId: tail[2] || '', view: 'share' };
         } catch { /* Invalid percent escapes are not a list name. */ }
         return null;
@@ -517,7 +547,7 @@
           !reservedListNames.has(title.toLowerCase()) && lists.filter(list => list.title === title).length === 1;
         const base = useName ? appBase + encodeURIComponent(title)
           : route.listId === '@default' && route.view === 'list' ? appBase : appBase + 'l/' + encodeURIComponent(route.listId);
-        const tail = route.view === 'new' ? '-/new' : route.view === 'share'
+        const tail = route.view === 'completed' ? '-/completed' : route.view === 'new' ? '-/new' : route.view === 'share'
           ? '-/share' + (route.taskId ? '/' + encodeURIComponent(route.taskId) : '')
           : route.taskId ? encodeURIComponent(route.taskId) : '';
         return tail ? base.replace(/\/$/, '') + '/' + tail : base;
@@ -543,6 +573,12 @@
       function parentRoute(route) {
         return route.view === 'share' && route.taskId
           ? { ...route, view: 'detail' } : listRoute(route.listId);
+      }
+
+      const completedRoute = () => ({ ...listRoute(), view: 'completed' });
+      function detailParent() {
+        const completed = completedRoute();
+        return history.state?.tasksFrom === routePath(completed) ? completed : listRoute();
       }
 
       function renderLists() {
@@ -613,13 +649,14 @@
         syncDeleteButtons();
       }
 
-      function taskRow(task) {
+      function taskRow(task, completed = false) {
         const li = document.createElement('li');
-        li.className = 'task';
+        li.className = completed ? 'task completed' : 'task';
         const check = document.createElement('button');
         check.type = 'button';
         check.className = 'check';
-        check.setAttribute('aria-label', '完了にする');
+        check.setAttribute('aria-label', completed ? '未完了にする' : '完了にする');
+        if (completed) check.textContent = '✓';
         const main = document.createElement('a');
         main.className = 'task-main';
         const destination = { ...listRoute(), view: 'detail', taskId: task.id };
@@ -657,7 +694,9 @@
           clearPendingDelete();
           removeTask(task, li);
         });
-        check.addEventListener('click', () => completeTask(task, li, check));
+        check.addEventListener('click', () => completed
+          ? reopenRow(task, check)
+          : completeTask(task, li, check));
         main.addEventListener('click', event => {
           if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || (event.button && event.button !== 0)) return;
           event.preventDefault();
@@ -684,6 +723,7 @@
             if (!tasksUl.children.length) empty.hidden = false;
           }, 250);
           showToast('完了しました');
+          if (activeRoute?.view === 'completed') loadCompleted();
         } catch (err) {
           li.classList.remove('completing');
           check.textContent = '';
@@ -698,6 +738,8 @@
           await api('delete', { taskId: task.id, listId });
           if (currentListId !== listId) return;
           visibleTasks = visibleTasks.filter(t => t.id !== task.id);
+          completedTasks = completedTasks.filter(t => t.id !== task.id);
+          if (activeRoute?.view === 'completed') updateCompletedLabel();
           deleteButtons.delete(task.id);
           li.remove();
           if (!tasksUl.children.length) empty.hidden = false;
@@ -738,7 +780,8 @@
         detailDueClear.hidden = !detailOriginal.due;
         detailList.textContent = listTitle.textContent;
         detailCheck.textContent = task.status === 'completed' ? '✓' : '';
-        detailCheck.disabled = task.status === 'completed';
+        detailCheck.disabled = false;
+        detailCheck.setAttribute('aria-label', task.status === 'completed' ? '未完了にする' : '完了にする');
         detailCheck.classList.toggle('done', task.status === 'completed');
         detailStatus.textContent = '';
         detailStatus.classList.remove('error');
@@ -799,30 +842,29 @@
         }
       }
 
-      $('detail-back').addEventListener('click', () => navigate(listRoute(), true));
+      $('detail-back').addEventListener('click', () => navigate(detailParent(), true));
       $('detail-share').addEventListener('click', () => {
         if (detailTask) return navigate({ ...listRoute(), view: 'share', taskId: detailTask.id });
       });
 
       detailCheck.addEventListener('click', async () => {
-        if (!detailTask || detailSaving || detailCheck.disabled) return;
+        if (!detailTask || detailSaving || !await saveDetailEdits() || !detailTask || detailSaving) return;
+        const restoring = detailTask.status === 'completed';
+        const route = detailParent();
         detailSaving = true;
-        detailCheck.textContent = '✓';
-        detailCheck.classList.add('done');
+        detailCheck.disabled = true;
         try {
-          await api('complete', { taskId: detailTask.id, listId: currentListId });
-          detailSaving = false;
+          await api(restoring ? 'reopen' : 'complete', { taskId: detailTask.id, listId: currentListId });
           exitDetail();
-          showToast('完了しました');
-          const route = listRoute();
           canonicalize(route, true);
+          showToast(restoring ? '未完了に戻しました' : '完了しました');
           return loadTasks(route);
         } catch (err) {
-          detailSaving = false;
-          detailCheck.textContent = '';
-          detailCheck.classList.remove('done');
           if (err.unauthorized) return backToSignIn('セッションが無効です。再度サインインしてください。');
-          showDetailStatus('完了に失敗しました。', true);
+          showDetailStatus(restoring ? '未完了に戻せませんでした。' : '完了に失敗しました。', true);
+        } finally {
+          detailSaving = false;
+          detailCheck.disabled = false;
         }
       });
 
@@ -837,9 +879,9 @@
         try {
           await api('delete', { taskId: detailTask.id, listId: currentListId });
           detailSaving = false;
+          const route = detailParent();
           exitDetail();
           showToast('削除しました');
-          const route = listRoute();
           canonicalize(route, true);
           return loadTasks(route);
         } catch (err) {
@@ -857,6 +899,95 @@
         detailDueClear.hidden = true;
       });
 
+      function showCompletedStatus(text, isError = false) {
+        completedStatus.textContent = text;
+        completedStatus.classList.toggle('error', isError);
+      }
+
+      function updateCompletedLabel() {
+        completedLabel.textContent = completedTasks.length && !completedNext
+          ? '完了（' + completedTasks.length + '）' : '完了';
+      }
+
+      function hideCompleted() {
+        completedSeq++;
+        completedBusy = false;
+        completedTasks = [];
+        completedNext = '';
+        completedToggle.setAttribute('aria-expanded', 'false');
+        completedPanel.hidden = true;
+        completedMore.hidden = true;
+        completedMore.disabled = false;
+        completedUl.replaceChildren();
+        updateCompletedLabel();
+        showCompletedStatus('');
+      }
+
+      async function loadCompleted(append = false) {
+        if (activeRoute?.view !== 'completed' || (append && (!completedNext || completedBusy))) return;
+        const seq = ++completedSeq;
+        const listId = currentListId;
+        completedBusy = true;
+        completedMore.disabled = true;
+        if (!append) {
+          completedTasks = [];
+          completedNext = '';
+          completedMore.hidden = true;
+          completedUl.replaceChildren();
+          updateCompletedLabel();
+        }
+        showCompletedStatus('読み込み中…');
+        try {
+          const data = await api('completed', { listId, ...(append ? { pageToken: completedNext } : {}) });
+          if (seq !== completedSeq || activeRoute?.view !== 'completed' || listId !== currentListId) return;
+          const seen = new Set(completedTasks.map(task => task.id));
+          for (const task of data.tasks || []) {
+            if (!task.id || task.status !== 'completed' || seen.has(task.id)) continue;
+            seen.add(task.id);
+            completedTasks.push(task);
+            completedUl.appendChild(taskRow(task, true));
+          }
+          completedNext = data.nextPageToken || '';
+          completedMore.hidden = !completedNext;
+          updateCompletedLabel();
+          showCompletedStatus(completedTasks.length ? '' : completedNext
+            ? 'このページには完了したタスクがありません。' : '完了したタスクはありません。');
+        } catch (err) {
+          if (seq !== completedSeq || listId !== currentListId) return;
+          if (err.unauthorized) return backToSignIn('セッションが無効です。再度サインインしてください。');
+          showCompletedStatus('完了したタスクを読み込めませんでした。', true);
+        } finally {
+          if (seq === completedSeq) {
+            completedBusy = false;
+            completedMore.disabled = false;
+          }
+        }
+      }
+
+      async function reopenRow(task, button) {
+        if (button.disabled || activeRoute?.view !== 'completed') return;
+        const listId = currentListId;
+        button.disabled = true;
+        try {
+          await api('reopen', { taskId: task.id, listId });
+          if (currentListId !== listId) return;
+          showToast('未完了に戻しました');
+          const route = activeRoute;
+          if (route?.view === 'completed' || route?.view === 'list') await loadTasks(route);
+        } catch (err) {
+          if (currentListId !== listId) return;
+          if (err.unauthorized) return backToSignIn('セッションが無効です。再度サインインしてください。');
+          showCompletedStatus('未完了に戻せませんでした。', true);
+        } finally {
+          button.disabled = false;
+        }
+      }
+
+      completedToggle.addEventListener('click', () => activeRoute?.view === 'completed'
+        ? navigate(listRoute(), true)
+        : navigate(completedRoute()));
+      completedMore.addEventListener('click', () => loadCompleted(true));
+
       function renderRoute(route, task = null) {
         if (route.view !== 'share' || !activeRoute || routePath(route) !== routePath(activeRoute)) {
           shareUrl.value = '';
@@ -872,6 +1003,12 @@
         addBar.hidden = route.view === 'share' || route.view === 'new';
         if (route.view === 'new') editorTitle.focus();
         if (route.view === 'detail' && task) openDetail(task);
+        hideCompleted();
+        if (route.view === 'completed') {
+          completedToggle.setAttribute('aria-expanded', 'true');
+          completedPanel.hidden = false;
+          loadCompleted();
+        }
       }
 
       async function loadTasks(requested = readRoute(), { reuse = false } = {}) {
@@ -886,6 +1023,7 @@
         };
         const needsList = missingRoute || route.listId !== currentListId;
         if (needsList && activeRoute) {
+          hideCompleted();
           tasksUl.replaceChildren();
           empty.hidden = true;
           addBar.hidden = true;
@@ -954,6 +1092,7 @@
           if (err.unauthorized) return backToSignIn('セッションが無効です。再度サインインしてください。');
           // A failed navigation must not leave the previous list's rows editable.
           activeRoute = null;
+          hideCompleted();
           visibleTasks = [];
           tasksUl.replaceChildren();
           app.hidden = false;
@@ -989,6 +1128,7 @@
         dropStoredSession();
         sessionToken = '';
         loadSeq++;
+        hideCompleted();
         activeRoute = null;
         defaultListId = '';
         visibleTasks = [];
