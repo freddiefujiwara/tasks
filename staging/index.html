@@ -213,6 +213,17 @@
     #editor-add { background: var(--accent); color: #fff; font-weight: 600; }
     #editor-cancel { color: var(--muted); }
 
+    .task.subtask { margin-inline-start: 24px; }
+    .task-parent-link, #detail-subtask-children a { color: var(--link); overflow-wrap: anywhere; }
+    #detail-subtask-children { margin: 0 8px 12px; padding-inline-start: 24px; }
+    #detail-subtask-children li { margin-block: 8px; }
+    .detail-hierarchy-form { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px; }
+    .detail-hierarchy-form input, .detail-hierarchy-form select {
+      flex: 1; min-width: 0; padding: 8px; font-size: 16px; color: var(--text);
+      background: var(--surface-elevated); border: 1px solid var(--border); border-radius: 8px;
+    }
+    .detail-hierarchy-form label { color: var(--muted); }
+
     /* Detail view (Google Tasks style) */
     #detail { padding-top: 4px; }
     .detail-bar { display: flex; align-items: center; gap: 4px; padding: 10px 4px; }
@@ -410,6 +421,20 @@
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M9 6h11M9 12h11M9 18h11"/><circle cx="4.5" cy="6" r="1.3" fill="currentColor" stroke="none"/><circle cx="4.5" cy="12" r="1.3" fill="currentColor" stroke="none"/><circle cx="4.5" cy="18" r="1.3" fill="currentColor" stroke="none"/></svg>
       <span id="detail-list"></span>
     </div>
+    <div id="detail-parent-row" class="detail-row" hidden>
+      <span>親タスク</span><span id="detail-parent"></span>
+    </div>
+    <ul id="detail-subtask-children" aria-label="サブタスク" hidden></ul>
+    <form id="detail-subtask-form" class="detail-hierarchy-form" hidden>
+      <input id="detail-subtask-title" type="text" placeholder="サブタスクのタイトル"
+        aria-label="サブタスクのタイトル" maxlength="1024" required>
+      <button id="detail-subtask-add" class="theme-toggle" type="submit">サブタスクを追加</button>
+    </form>
+    <form id="detail-move-form" class="detail-hierarchy-form" hidden>
+      <label for="detail-move-parent">親タスクを変更</label>
+      <select id="detail-move-parent"></select>
+      <button id="detail-move-save" class="theme-toggle" type="submit">変更</button>
+    </form>
     <div id="detail-status" role="status"></div>
   </section>
 
@@ -542,6 +567,7 @@
       let currentListId = '@default';
       let defaultListId = '';
       let visibleTasks = [];
+      let supportsSubtasks = false;
       let activeRoute = null;
       let loadSeq = 0;
       let completedSeq = 0;
@@ -730,18 +756,66 @@
         syncDeleteButtons();
       }
 
-      function taskRow(task, completed = false) {
+      // The API returns a flat array. A filtered/missing parent must not hide its children.
+      // Track ids while traversing so even a malformed cycle cannot drop or duplicate rows.
+      function groupedTasks(tasks) {
+        const byId = new Map(tasks.filter(task => task.id).map(task => [task.id, task]));
+        const children = new Map();
+        for (const task of byId.values()) {
+          const parent = task.parent !== task.id && byId.has(task.parent) ? task.parent : null;
+          if (!children.has(parent)) children.set(parent, []);
+          children.get(parent).push(task);
+        }
+        for (const siblings of children.values()) {
+          siblings.sort((a, b) => {
+            if (a.position === b.position) return 0;
+            if (!a.position) return 1;
+            if (!b.position) return -1;
+            return a.position < b.position ? -1 : 1; // Google positions are lexicographic strings.
+          });
+        }
+        const seen = new Set();
+        const rows = [];
+        function visit(root) {
+          const stack = [{ task: root, child: false }];
+          while (stack.length) {
+            const row = stack.pop();
+            if (seen.has(row.task.id)) continue;
+            seen.add(row.task.id);
+            rows.push(row);
+            const nested = children.get(row.task.id) || [];
+            for (let i = nested.length - 1; i >= 0; i--) stack.push({ task: nested[i], child: true });
+          }
+        }
+        for (const root of children.get(null) || []) visit(root);
+        for (const task of byId.values()) visit(task);
+        return rows;
+      }
+
+      function taskLink(taskId, title) {
+        const link = document.createElement('a');
+        const destination = { ...listRoute(), view: 'detail', taskId };
+        link.setAttribute('href', routePath(destination));
+        if (title !== undefined) link.textContent = title;
+        link.addEventListener('click', event => {
+          if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || (event.button && event.button !== 0)) return;
+          event.preventDefault();
+          return navigate(destination);
+        });
+        return link;
+      }
+
+      function taskRow(task, completed = false, child = false) {
         const li = document.createElement('li');
         li.className = completed ? 'task completed' : 'task';
+        if (child) li.classList.add('subtask');
         const check = document.createElement('button');
         check.type = 'button';
         check.className = 'check';
         check.setAttribute('aria-label', completed ? '未完了にする' : '完了にする');
         if (completed) check.textContent = '✓';
-        const main = document.createElement('a');
+        const main = taskLink(task.id);
         main.className = 'task-main';
-        const destination = { ...listRoute(), view: 'detail', taskId: task.id };
-        main.setAttribute('href', routePath(destination));
         const title = document.createElement('div');
         title.className = 'task-title';
         title.textContent = task.title || '(無題)';
@@ -778,11 +852,6 @@
         check.addEventListener('click', () => completed
           ? reopenRow(task, check)
           : completeTask(task, li, check));
-        main.addEventListener('click', event => {
-          if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || (event.button && event.button !== 0)) return;
-          event.preventDefault();
-          return navigate(destination);
-        });
         li.appendChild(check);
         li.appendChild(main);
         li.appendChild(del);
@@ -792,12 +861,18 @@
       async function completeTask(task, li, check) {
         if (li.classList.contains('completing')) return;
         const listId = currentListId;
+        const hasChildren = visibleTasks.some(t => t.parent === task.id);
         li.classList.add('completing');
         check.textContent = '✓';
         try {
           await api('complete', { taskId: task.id, listId });
           if (currentListId !== listId) return;
           visibleTasks = visibleTasks.filter(t => t.id !== task.id);
+          if (hasChildren && ['list', 'completed'].includes(activeRoute?.view)) {
+            showToast('完了しました');
+            // Refresh instead of guessing how Google updated the children.
+            return loadTasks(activeRoute);
+          }
           li.classList.add('removing');
           setTimeout(() => {
             li.remove();
@@ -815,9 +890,14 @@
 
       async function removeTask(task, li) {
         const listId = currentListId;
+        const hasChildren = [...visibleTasks, ...completedTasks].some(t => t.parent === task.id);
         try {
           await api('delete', { taskId: task.id, listId });
           if (currentListId !== listId) return;
+          if (hasChildren && ['list', 'completed'].includes(activeRoute?.view)) {
+            showToast('削除しました');
+            return loadTasks(activeRoute);
+          }
           visibleTasks = visibleTasks.filter(t => t.id !== task.id);
           completedTasks = completedTasks.filter(t => t.id !== task.id);
           if (activeRoute?.view === 'completed') updateCompletedLabel();
@@ -848,7 +928,50 @@
           + String(d.getDate()).padStart(2, '0');
       }
 
-      function openDetail(task) {
+      function renderHierarchy(task, parent) {
+        const parentNode = $('detail-parent');
+        const showParent = !!task.parent && task.parent !== task.id;
+        $('detail-parent-row').hidden = !showParent;
+        parentNode.replaceChildren();
+        if (parent) {
+          const link = taskLink(parent.id, parent.title || '(無題)');
+          link.className = 'task-parent-link';
+          parentNode.appendChild(link);
+        } else if (showParent) {
+          parentNode.textContent = '表示できません';
+        }
+
+        const children = groupedTasks(visibleTasks.filter(item => item.parent === task.id && item.id !== task.id));
+        const childList = $('detail-subtask-children');
+        childList.replaceChildren();
+        childList.hidden = !children.length;
+        for (const { task: child } of children) {
+          const row = document.createElement('li');
+          row.appendChild(taskLink(child.id, child.title || '(無題)'));
+          childList.appendChild(row);
+        }
+        const writable = supportsSubtasks && task.status !== 'completed';
+        $('detail-subtask-form').hidden = !writable || !!task.parent || !!task.assigned;
+        $('detail-subtask-title').value = '';
+        const move = $('detail-move-parent');
+        move.replaceChildren();
+        const choices = [{ id: '', title: 'リスト直下' }];
+        if (task.parent && !visibleTasks.some(item => item.id === task.parent && !item.parent)) {
+          choices.push({ id: task.parent, title: parent?.title || '現在の親タスク' });
+        }
+        if (!children.length) choices.push(...visibleTasks.filter(item => !item.parent && !item.assigned && item.id !== task.id));
+        for (const choice of choices) {
+          const option = document.createElement('option');
+          option.value = choice.id;
+          option.textContent = choice.title || '(無題)';
+          move.appendChild(option);
+        }
+        move.value = task.parent || '';
+        $('detail-move-form').hidden = !writable || !!task.assigned || choices.length <= 1;
+        $('detail-move-save').disabled = true;
+      }
+
+      function openDetail(task, parent = null) {
         detailTask = task;
         detailOriginal = {
           title: task.title || '',
@@ -860,6 +983,7 @@
         detailDue.value = detailOriginal.due;
         detailDueClear.hidden = !detailOriginal.due;
         detailList.textContent = listTitle.textContent;
+        renderHierarchy(task, parent);
         detailCheck.textContent = task.status === 'completed' ? '✓' : '';
         detailCheck.disabled = false;
         detailCheck.setAttribute('aria-label', task.status === 'completed' ? '未完了にする' : '完了にする');
@@ -922,6 +1046,57 @@
           detailSaving = false;
         }
       }
+
+      let hierarchyBusy = false;
+      async function changeHierarchy(action, fields) {
+        if (!detailTask || hierarchyBusy || !supportsSubtasks) return;
+        const task = detailTask;
+        const listId = currentListId;
+        const session = sessionToken;
+        const active = () => detailTask === task && currentListId === listId && sessionToken === session;
+        hierarchyBusy = true;
+        const controls = ['detail-subtask-title', 'detail-subtask-add', 'detail-move-parent', 'detail-move-save']
+          .map($);
+        try {
+          if (!await saveDetailEdits() || !active()) return;
+          detailSaving = true;
+          const editable = [detailTitle, detailNotes, detailDue, detailDueClear, detailCheck, detailDel];
+          for (const control of [...controls, ...editable]) control.disabled = true;
+          try {
+            await api(action, { listId, ...fields });
+          } finally {
+            detailSaving = false;
+            for (const control of [...controls, ...editable]) control.disabled = false;
+          }
+          if (!active()) return;
+          showToast(action === 'add' ? 'サブタスクを追加しました' : '親タスクを変更しました');
+          await loadTasks(activeRoute);
+        } catch (err) {
+          if (!active()) return;
+          if (err.unauthorized) return backToSignIn('セッションが無効です。再度サインインしてください。');
+          showDetailStatus(action === 'add' ? 'サブタスクを追加できませんでした。' : '親タスクを変更できませんでした。', true);
+        } finally {
+          hierarchyBusy = false;
+        }
+      }
+
+      $('detail-subtask-form').addEventListener('submit', event => {
+        event.preventDefault();
+        const title = $('detail-subtask-title').value.trim();
+        if (detailTask && title && !$('detail-subtask-form').hidden) {
+          return changeHierarchy('add', { title, parent: detailTask.id });
+        }
+      });
+      $('detail-move-parent').addEventListener('change', () => {
+        $('detail-move-save').disabled = $('detail-move-parent').value === (detailTask?.parent || '');
+      });
+      $('detail-move-form').addEventListener('submit', event => {
+        event.preventDefault();
+        const parent = $('detail-move-parent').value;
+        if (detailTask && !$('detail-move-form').hidden && parent !== (detailTask.parent || '')) {
+          return changeHierarchy('move', { taskId: detailTask.id, parent: parent || null });
+        }
+      });
 
       $('detail-back').addEventListener('click', () => navigate(detailParent(), true));
       $('detail-share').addEventListener('click', () => {
@@ -1026,8 +1201,8 @@
             if (!task.id || task.status !== 'completed' || seen.has(task.id)) continue;
             seen.add(task.id);
             completedTasks.push(task);
-            completedUl.appendChild(taskRow(task, true));
           }
+          completedUl.replaceChildren(...groupedTasks(completedTasks).map(({ task, child }) => taskRow(task, true, child)));
           completedNext = data.nextPageToken || '';
           completedMore.hidden = !completedNext;
           updateCompletedLabel();
@@ -1120,7 +1295,7 @@
         }
       });
 
-      function renderRoute(route, task = null) {
+      function renderRoute(route, task = null, parent = null) {
         if (route.view !== 'share' || !activeRoute || routePath(route) !== routePath(activeRoute)) {
           resetShareCard();
         }
@@ -1140,7 +1315,7 @@
           listCreateName.value = '';
           showListCreateStatus('');
         }
-        if (route.view === 'detail' && task) openDetail(task);
+        if (route.view === 'detail' && task) openDetail(task, parent);
         hideCompleted();
         if (route.view === 'completed') {
           completedToggle.setAttribute('aria-expanded', 'true');
@@ -1156,6 +1331,7 @@
         let route = initial;
         const updateMetadata = data => {
           lists = data.lists || [];
+          supportsSubtasks = data.supportsSubtasks === true;
           if (data.listId && currentListId === '@default') defaultListId = data.listId;
           else if (!defaultListId && currentListId === '@default') defaultListId = lists.find(l => l.id === '@default')?.id || '';
         };
@@ -1221,9 +1397,22 @@
               return;
             }
           }
+          let parent = null;
+          if (selectedTask?.parent && selectedTask.parent !== selectedTask.id) {
+            parent = visibleTasks.find(task => task.id === selectedTask.parent) || null;
+            if (!parent) {
+              try {
+                const result = await api('get', { listId: currentListId, taskId: selectedTask.parent });
+                if (result.task?.id === selectedTask.parent) parent = result.task;
+              } catch (err) {
+                if (err.unauthorized) throw err;
+              }
+              if (seq !== loadSeq) return;
+            }
+          }
           canonicalize(route, true);
           renderTaskList();
-          renderRoute(route, selectedTask);
+          renderRoute(route, selectedTask, parent);
           showStatus('');
         } catch (err) {
           if (seq !== loadSeq) return;
@@ -1251,7 +1440,7 @@
         clearPendingDelete();
         deleteButtons.clear();
         tasksUl.replaceChildren();
-        for (const task of visibleTasks) tasksUl.appendChild(taskRow(task));
+        for (const { task, child } of groupedTasks(visibleTasks)) tasksUl.appendChild(taskRow(task, false, child));
         empty.hidden = tasksUl.children.length > 0;
       }
 

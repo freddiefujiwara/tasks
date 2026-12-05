@@ -1318,3 +1318,129 @@ for (const page of pages) {
     assert.match(env.byId['share-status'].textContent, /長押し/);
   });
 }
+
+for (const page of pages) {
+  const task = (id, parent = null, position = null, status = 'needsAction') => ({
+    id, title: id, parent, position, status,
+  });
+  const options = api => ({
+    storage: { [page.sessionKey]: storedSession('sess-1') },
+    fetchHandler: defaultHandler(api),
+  });
+  const list = tasks => apiOk({ ok: true, supportsSubtasks: true, lists: sampleLists, tasks });
+  const titleOf = row => row.find(el => el.className === 'task-title').textContent;
+  const open = row => row.find(el => el.className === 'task-main').fire('click');
+
+  test(`${page.name}: groups 12 children under their parent and sorts siblings by position`, async () => {
+    const items = Array.from({ length: 12 }, (_, i) =>
+      task('child-' + (12 - i), 'parent', String(12 - i).padStart(2, '0')));
+    items.push(task('orphan', 'missing', '04'), task('parent', null, '02'), task('other', null, '03'));
+    const { byId } = loadPage(page, options(() => list(items)));
+    await tick();
+    const rows = byId.tasks.children;
+    assert.deepEqual(rows.map(titleOf), [
+      'parent', ...Array.from({ length: 12 }, (_, i) => 'child-' + (i + 1)), 'other', 'orphan',
+    ]);
+    assert.ok(rows.slice(1, 13).every(row => row.classList.contains('subtask')));
+    assert.equal(rows.at(-1).classList.contains('subtask'), false);
+    await open(rows[1]);
+    assert.equal(byId['detail-parent'].textContent, 'parent');
+    assert.match(byId['detail-parent'].children[0].getAttribute('href'), /\/parent$/);
+    assert.equal(byId['detail-subtask-form'].hidden, true);
+  });
+
+  test(`${page.name}: adds, moves, and promotes a subtask without changing its detail URL`, async () => {
+    const calls = [];
+    let items = [task('parent', null, '01'), task('other', null, '02')];
+    const { byId, location } = loadPage(page, options(body => {
+      calls.push(body);
+      if (body.action === 'add') items.push(task(body.title, body.parent, '01'));
+      if (body.action === 'move') items = items.map(item => item.id === body.taskId ? { ...item, parent: body.parent } : item);
+      return list(items);
+    }));
+    await tick();
+    await open(byId.tasks.children[0]);
+    assert.equal(byId['detail-subtask-form'].hidden, false);
+    byId['detail-subtask-title'].value = 'new-child';
+    await byId['detail-subtask-form'].fire('submit');
+    assert.equal(calls.find(body => body.action === 'add').parent, 'parent');
+    assert.equal(byId['detail-subtask-children'].textContent, 'new-child');
+    await byId['detail-subtask-children'].children[0].children[0].fire('click');
+    const childUrl = location.pathname;
+    const select = byId['detail-move-parent'];
+    select.value = 'other';
+    await select.fire('change');
+    await byId['detail-move-form'].fire('submit');
+    assert.equal(byId['detail-parent'].textContent, 'other');
+    assert.equal(location.pathname, childUrl);
+    select.value = '';
+    await select.fire('change');
+    await byId['detail-move-form'].fire('submit');
+    assert.equal(byId['detail-parent-row'].hidden, true);
+    assert.equal(location.pathname, childUrl);
+    assert.deepEqual(calls.filter(b => b.action === 'move').map(b => [b.taskId, b.parent]), [
+      ['new-child', 'other'], ['new-child', null],
+    ]);
+  });
+
+  test(`${page.name}: reads completed parent by ID and keeps recovered children visible`, async () => {
+    const calls = [];
+    const child = task('child', 'done-parent');
+    const { byId } = loadPage(page, {
+      ...options(body => {
+        calls.push(body);
+        if (body.action === 'get') return apiOk({ ok: true, task: task('done-parent', null, null, 'completed') });
+        return list([child]);
+      }),
+      pathname: page.base + 'My%20Tasks/child',
+    });
+    await tick();
+    assert.equal(byId.tasks.children[0].classList.contains('subtask'), false);
+    assert.equal(byId['detail-parent'].textContent, 'done-parent');
+    assert.deepEqual(calls.filter(b => b.action === 'get').map(b => b.taskId), ['done-parent']);
+  });
+
+  test(`${page.name}: refreshes related tasks after completing the parent`, async () => {
+    let items = [task('parent'), task('child', 'parent')];
+    const { byId } = loadPage(page, options(body => {
+      if (body.action === 'complete') items = items.filter(t => t.id !== body.taskId);
+      return list(items);
+    }));
+    await tick();
+    await byId.tasks.children[0].find(el => el.className === 'check').fire('click');
+    assert.deepEqual(byId.tasks.children.map(titleOf), ['child']);
+    assert.equal(byId.tasks.children[0].classList.contains('subtask'), false);
+  });
+
+  test(`${page.name}: does not expose writes when the backend lacks subtask support`, async () => {
+    const { byId } = loadPage(page, options(() =>
+      apiOk({ ok: true, lists: sampleLists, tasks: [task('parent'), task('other')] })));
+    await tick();
+    await open(byId.tasks.children[0]);
+    assert.equal(byId['detail-subtask-form'].hidden, true);
+    assert.equal(byId['detail-move-form'].hidden, true);
+  });
+}
+
+for (const page of pages) {
+  test(`${page.name}: a completed child remains visible until its parent arrives on a later page`, async () => {
+    const child = { id: 'child', title: 'Child', status: 'completed', parent: 'parent', position: '02' };
+    const parent = { id: 'parent', title: 'Parent', status: 'completed', position: '01' };
+    const { byId } = loadPage(page, {
+      pathname: page.base + 'My%20Tasks/-/completed',
+      storage: { [page.sessionKey]: storedSession('sess-1') },
+      fetchHandler: defaultHandler(body => {
+        if (body.action !== 'completed') return apiOk({ ok: true, lists: sampleLists, tasks: [] });
+        return apiOk(body.pageToken ? { ok: true, tasks: [parent] }
+          : { ok: true, tasks: [child], nextPageToken: 'later' });
+      }),
+    });
+    await tick();
+    const rows = byId['completed-tasks'];
+    assert.equal(rows.children.length, 1);
+    assert.equal(rows.children[0].classList.contains('subtask'), false);
+    await byId['completed-more'].fire('click');
+    assert.deepEqual(rows.children.map(r => r.find(e => e.className === 'task-title').textContent), ['Parent', 'Child']);
+    assert.equal(rows.children[1].classList.contains('subtask'), true);
+  });
+}
