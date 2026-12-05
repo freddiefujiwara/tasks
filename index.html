@@ -90,13 +90,13 @@
       display: flex; align-items: center; gap: 6px;
       font-size: 20px; font-weight: 600;
       padding: 6px 8px; border-radius: 8px;
-      max-width: 70%;
+      max-width: 70%; min-width: 0;
     }
     #list-button .caret { color: var(--muted); font-size: 14px; }
     #list-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     header .spacer { flex: 1; }
     .icon-button {
-      width: 40px; height: 40px; border-radius: 50%;
+      width: 40px; height: 40px; border-radius: 50%; flex: none;
       display: grid; place-items: center;
       color: var(--muted); font-size: 18px;
     }
@@ -248,19 +248,36 @@
     #detail-status { font-size: 14px; color: var(--muted); min-height: 20px; padding: 4px 8px; }
     #detail-status.error { color: var(--error); }
 
-    /* Share link panel (same as /gmail) */
-    #share-open { color: var(--link); font-size: 14px; padding: 6px 8px; }
-    .share-title { font-size: 20px; margin: 8px; }
-    .share-note { color: var(--muted); font-size: 14px; margin: 0 8px 16px; }
-    .share-label { display: block; font-size: 14px; margin: 0 8px; }
-    #share-url {
-      width: 100%; margin-top: 6px; background: var(--surface-elevated);
-      border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px;
+    /* Shared rounded controls: /gmail, /health, /social and /asset. */
+    .theme-toggle {
+      border: 1px solid var(--border); background: var(--surface); color: var(--text);
+      border-radius: 999px; padding: 6px 12px; font: inherit; cursor: pointer; white-space: nowrap;
+      display: inline-flex; align-items: center; justify-content: center; min-height: 36px;
     }
-    #share-status { font-size: 14px; color: var(--muted); min-height: 20px; padding: 4px 8px; }
+    .theme-toggle:hover { background: var(--surface-elevated); border-color: var(--primary); }
+    .theme-toggle:disabled { color: var(--muted); background: var(--surface); cursor: default; }
+    .theme-toggle:focus-visible, .icon-button:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
+    #share-open, #detail-share { font-size: 14px; flex: none; }
+    .share-title { font-size: 20px; margin: 8px; }
+    .share-card { margin-top: 12px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
+    .share-card .share-title { margin: 0 0 8px; }
+    .share-note, .share-expiry, .share-label { color: var(--muted); font-size: 14px; }
+    .share-note { margin: 0 0 12px; }
+    .share-expiry { margin: 0 0 8px; }
+    .share-label { display: block; flex: 1; min-width: 0; }
+    .share-url-row, .share-actions { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; }
+    #share-url {
+      display: block; width: 100%; margin-top: 4px; background: var(--bg);
+      border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 16px;
+    }
+    #share-status { font-size: 14px; color: var(--muted); min-height: 1.25em; margin: 8px 0; overflow-wrap: anywhere; }
     #share-status.error { color: var(--error); }
-    .share-actions { display: flex; justify-content: flex-end; padding: 0 8px; }
-    #share-issue { background: var(--accent); color: #fff; font-weight: 600; border-radius: 999px; padding: 8px 18px; }
+    .share-actions { margin-top: 8px; }
+    @media (max-width: 360px) {
+      #share-open, #detail-share { padding-inline: 8px; }
+      header .icon-button { width: 36px; }
+      .share-label { flex-basis: 100%; }
+    }
 
     #toast {
       position: fixed; left: 50%; transform: translateX(-50%);
@@ -294,7 +311,8 @@
       </button>
       <span class="spacer"></span>
       <button id="theme-toggle" class="icon-button" type="button" title="テーマ切り替え">◐</button>
-      <button id="share-open" type="button" title="共有リンク" hidden>共有リンク</button>
+      <button id="list-copy-link" class="icon-button" type="button" title="このリストのURLをコピー" aria-label="このリストのURLをコピー"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a4 4 0 0 0 6 .5l3-3a4 4 0 0 0-5.7-5.7l-1.7 1.7"/><path d="M14 11a4 4 0 0 0-6-.5l-3 3a4 4 0 0 0 5.7 5.7l1.7-1.7"/></svg></button>
+      <button id="share-open" class="theme-toggle" type="button" hidden>共有リンク</button>
       <button id="sign-out" class="icon-button" type="button" title="サインアウト">⎋</button>
     </header>
     <div id="lists-panel" hidden></div>
@@ -330,15 +348,21 @@
   </section>
 
   <section id="share" class="view" hidden>
-    <div class="detail-bar">
-      <button id="share-close" class="icon-button" type="button" aria-label="戻る">←</button>
-    </div>
-    <h2 class="share-title">共有リンク</h2>
-    <p class="share-note">このリンクを開くと、Googleログインなしで共有元のリストやタスクが開きます。リンクを持つ人はすべてのリストを閲覧・編集できます。有効期限は発行から1か月で、再発行すると以前のリンクは無効になります。</p>
-    <label class="share-label">リンク <input id="share-url" readonly></label>
-    <p id="share-status" role="status"></p>
-    <div class="share-actions">
-      <button id="share-issue" type="button">リンクを発行する</button>
+    <div class="share-card">
+      <h2 class="share-title">共有リンク</h2>
+      <p class="share-note">共有リンクはGoogleログインなしで使え、有効期限は発行から1か月です。リンクを持つ人はすべてのリストを閲覧・編集できます。再発行すると以前のリンクは無効になり、画面を閉じると発行したURLは再表示できません。</p>
+      <div id="share-issued" hidden>
+        <p id="share-expiry" class="share-expiry"></p>
+        <div class="share-url-row">
+          <label class="share-label">共有URL <input id="share-url" type="text" readonly></label>
+          <button id="share-copy" class="theme-toggle" type="button">URLをコピー</button>
+        </div>
+      </div>
+      <p id="share-status" role="status" aria-live="polite"></p>
+      <div class="share-actions">
+        <button id="share-issue" class="theme-toggle" type="button">1か月間有効なURLを発行</button>
+        <button id="share-close" class="theme-toggle" type="button">閉じる</button>
+      </div>
     </div>
   </section>
 
@@ -346,7 +370,8 @@
     <div class="detail-bar">
       <button id="detail-back" class="icon-button" type="button" aria-label="戻る">←</button>
       <span class="spacer"></span>
-      <button id="detail-share" type="button" class="icon-button">共有リンク</button>
+      <button id="detail-copy-link" class="icon-button" type="button" title="このタスクのURLをコピー" aria-label="このタスクのURLをコピー"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a4 4 0 0 0 6 .5l3-3a4 4 0 0 0-5.7-5.7l-1.7 1.7"/><path d="M14 11a4 4 0 0 0-6-.5l-3 3a4 4 0 0 0 5.7 5.7l1.7-1.7"/></svg></button>
+      <button id="detail-share" class="theme-toggle" type="button">共有リンク</button>
       <button id="detail-del" class="icon-button" type="button" aria-label="削除">×</button>
     </div>
     <div class="detail-title-row">
@@ -421,7 +446,8 @@
         detailStatus = $('detail-status'), detailCheck = $('detail-check'),
         detailDel = $('detail-del'),
         sharePanel = $('share'), shareUrl = $('share-url'),
-        shareStatus = $('share-status'),
+        shareStatus = $('share-status'), shareIssued = $('share-issued'),
+        shareExpiry = $('share-expiry'), shareIssue = $('share-issue'), shareCopy = $('share-copy'),
         completedToggle = $('completed-toggle'), completedLabel = $('completed-label'),
         completedPanel = $('completed-panel'), completedStatus = $('completed-status'),
         completedUl = $('completed-tasks'), completedMore = $('completed-more'),
@@ -1077,9 +1103,7 @@
 
       function renderRoute(route, task = null) {
         if (route.view !== 'share' || !activeRoute || routePath(route) !== routePath(activeRoute)) {
-          shareUrl.value = '';
-          shareStatus.textContent = '';
-          shareStatus.classList.remove('error');
+          resetShareCard();
         }
         activeRoute = route;
         exitDetail();
@@ -1248,21 +1272,62 @@
       // Share link panel and sign-in, the same flow as /gmail: the
       // signed-in owner issues a link from here, and an incoming
       // #share= token is exchanged for a normal session at boot.
-      function clearShare() {
-        sharePanel.hidden = true;
-        $('share-open').hidden = true;
+      function resetShareCard() {
         shareUrl.value = '';
+        shareIssued.hidden = true;
+        shareExpiry.textContent = '';
+        shareIssue.textContent = '1か月間有効なURLを発行';
         shareStatus.textContent = '';
         shareStatus.classList.remove('error');
       }
+
+      function clearShare() {
+        sharePanel.hidden = true;
+        $('share-open').hidden = true;
+        resetShareCard();
+      }
+
+      async function copyUrl(url, input = null) {
+        try {
+          if (typeof navigator.clipboard?.writeText === 'function') {
+            await navigator.clipboard.writeText(url);
+            return true;
+          }
+        } catch { /* Older iOS and restricted webviews can use the selected field. */ }
+        if (!input) return false;
+        try {
+          input.focus();
+          input.select();
+          return document.execCommand('copy') === true;
+        } catch { return false; }
+      }
+
+      async function copyCurrentPage() {
+        if (!sessionToken || !activeRoute) return;
+        // An ordinary link never carries the temporary sign-in token.
+        const url = location.origin + routePath(activeRoute);
+        showToast(await copyUrl(url) ? 'URLをコピーしました' : 'コピーできませんでした。アドレスバーからコピーしてください。');
+      }
+
+      $('list-copy-link').addEventListener('click', copyCurrentPage);
+      $('detail-copy-link').addEventListener('click', copyCurrentPage);
+      shareCopy.addEventListener('click', async () => {
+        if (!sessionToken || activeRoute?.view !== 'share' || !shareUrl.value || shareCopy.disabled) return;
+        const route = activeRoute;
+        const copied = await copyUrl(shareUrl.value, shareUrl);
+        if (activeRoute !== route) return;
+        shareStatus.textContent = copied ? 'コピーしました' : 'コピーできませんでした。URLを長押ししてコピーしてください。';
+        shareStatus.classList.toggle('error', !copied);
+      });
       $('share-open').addEventListener('click', () => navigate({ ...listRoute(), view: 'share' }));
       $('share-close').addEventListener('click', () => {
         if (activeRoute?.view === 'share') return navigate(parentRoute(activeRoute), true);
       });
-      $('share-issue').addEventListener('click', async () => {
-        if (!sessionToken || activeRoute?.view !== 'share') return;
+      shareIssue.addEventListener('click', async () => {
+        if (!sessionToken || activeRoute?.view !== 'share' || shareIssue.disabled) return;
         const issuingFor = activeRoute;
-        $('share-issue').disabled = true;
+        shareIssue.disabled = true;
+        shareCopy.disabled = true;
         shareStatus.textContent = '発行中…';
         shareStatus.classList.remove('error');
         try {
@@ -1272,6 +1337,9 @@
             shareUrl.value = location.origin + routePath({
               ...issuingFor, view: issuingFor.taskId ? 'detail' : 'list',
             }) + '#share=' + result.token;
+            shareIssued.hidden = false;
+            shareExpiry.textContent = '有効期限：' + formatDate(result.expiresAt);
+            shareIssue.textContent = '新しいURLを発行し直す';
             shareStatus.textContent = '発行しました。有効期限は ' + formatDate(result.expiresAt) + ' までです。';
           } else {
             shareStatus.textContent = '発行できませんでした。';
@@ -1283,7 +1351,8 @@
             shareStatus.classList.add('error');
           }
         } finally {
-          $('share-issue').disabled = false;
+          shareIssue.disabled = false;
+          shareCopy.disabled = false;
         }
       });
 
