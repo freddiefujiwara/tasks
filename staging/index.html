@@ -189,6 +189,41 @@
     #editor-add { background: var(--accent); color: #fff; font-weight: 600; }
     #editor-cancel { color: var(--muted); }
 
+    /* Detail view (Google Tasks style) */
+    #detail { padding-top: 4px; }
+    .detail-bar { display: flex; align-items: center; gap: 4px; padding: 10px 4px; }
+    .detail-bar .spacer { flex: 1; }
+    #detail-del.confirm {
+      width: auto; border-radius: 999px; padding: 0 10px;
+      font-size: 13px; color: var(--error); border: 1px solid var(--error); height: 30px;
+    }
+    .detail-title-row { display: flex; align-items: flex-start; gap: 12px; padding: 8px 8px 4px; }
+    #detail-check {
+      flex: none; width: 26px; height: 26px; margin-top: 7px;
+      border: 2px solid var(--muted); border-radius: 50%;
+      display: grid; place-items: center;
+      color: #fff; font-size: 15px; line-height: 1;
+    }
+    #detail-check.done { background: var(--accent); border-color: var(--accent); }
+    #detail-title {
+      flex: 1; min-width: 0; font-size: 22px; font-weight: 600;
+      background: none; border: 0; outline: none; padding: 6px 0;
+    }
+    .detail-row { display: flex; align-items: flex-start; gap: 14px; padding: 12px 8px; }
+    .detail-row svg { flex: none; width: 22px; height: 22px; color: var(--muted); margin-top: 2px; }
+    #detail-notes {
+      flex: 1; min-width: 0; background: none; border: 0; outline: none;
+      resize: vertical; min-height: 56px; padding: 2px 0;
+    }
+    #detail-due {
+      background: var(--surface-elevated); color: var(--text);
+      border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px;
+    }
+    #detail-due-clear { color: var(--link); padding: 6px 8px; }
+    #detail-list { padding-top: 3px; }
+    #detail-status { font-size: 14px; color: var(--muted); min-height: 20px; padding: 4px 8px; }
+    #detail-status.error { color: var(--error); }
+
     #toast {
       position: fixed; left: 50%; transform: translateX(-50%);
       bottom: calc(84px + env(safe-area-inset-bottom)); z-index: 8;
@@ -232,6 +267,32 @@
     </div>
   </section>
 
+  <section id="detail" class="view" hidden>
+    <div class="detail-bar">
+      <button id="detail-back" class="icon-button" type="button" aria-label="戻る">←</button>
+      <span class="spacer"></span>
+      <button id="detail-del" class="icon-button" type="button" aria-label="削除">×</button>
+    </div>
+    <div class="detail-title-row">
+      <button id="detail-check" type="button" aria-label="完了にする"></button>
+      <input id="detail-title" type="text" placeholder="タイトル" autocomplete="off">
+    </div>
+    <div class="detail-row">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
+      <textarea id="detail-notes" placeholder="詳細を追加" rows="3"></textarea>
+    </div>
+    <div class="detail-row">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/></svg>
+      <input id="detail-due" type="date">
+      <button id="detail-due-clear" type="button" hidden>クリア</button>
+    </div>
+    <div class="detail-row">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M9 6h11M9 12h11M9 18h11"/><circle cx="4.5" cy="6" r="1.3" fill="currentColor" stroke="none"/><circle cx="4.5" cy="12" r="1.3" fill="currentColor" stroke="none"/><circle cx="4.5" cy="18" r="1.3" fill="currentColor" stroke="none"/></svg>
+      <span id="detail-list"></span>
+    </div>
+    <div id="detail-status" role="status"></div>
+  </section>
+
   <div id="add-bar" hidden>
     <button id="add-open" type="button"><span class="plus">＋</span>新しいタスク</button>
   </div>
@@ -270,7 +331,12 @@
         tasksUl = $('tasks'), empty = $('empty'),
         addBar = $('add-bar'), addOpen = $('add-open'),
         editor = $('editor'), editorTitle = $('editor-title'),
-        editorNotes = $('editor-notes'), toast = $('toast');
+        editorNotes = $('editor-notes'), toast = $('toast'),
+        detail = $('detail'), detailTitle = $('detail-title'),
+        detailNotes = $('detail-notes'), detailDue = $('detail-due'),
+        detailDueClear = $('detail-due-clear'), detailList = $('detail-list'),
+        detailStatus = $('detail-status'), detailCheck = $('detail-check'),
+        detailDel = $('detail-del');
 
       // Theme: stored preference wins, otherwise dark (same as /asset).
       const storedTheme = localStorage.getItem(themeKey);
@@ -446,6 +512,7 @@
           removeTask(task, li);
         });
         check.addEventListener('click', () => completeTask(task, li, check));
+        main.addEventListener('click', () => openDetail(task));
         li.appendChild(check);
         li.appendChild(main);
         li.appendChild(del);
@@ -484,6 +551,149 @@
         }
       }
 
+      // Detail view: like Google Tasks, editing happens in place and
+      // is saved automatically when the view is closed (back arrow).
+      let detailTask = null;
+      let detailOriginal = null;
+      let detailSaving = false;
+
+      function dueInputValue(due) {
+        if (!due) return '';
+        const d = new Date(due);
+        if (Number.isNaN(d.getTime())) return '';
+        return d.getFullYear() + '-'
+          + String(d.getMonth() + 1).padStart(2, '0') + '-'
+          + String(d.getDate()).padStart(2, '0');
+      }
+
+      function openDetail(task) {
+        detailTask = task;
+        detailOriginal = {
+          title: task.title || '',
+          notes: task.notes || '',
+          due: dueInputValue(task.due),
+        };
+        detailTitle.value = detailOriginal.title;
+        detailNotes.value = detailOriginal.notes;
+        detailDue.value = detailOriginal.due;
+        detailDueClear.hidden = !detailOriginal.due;
+        detailList.textContent = listTitle.textContent;
+        detailCheck.textContent = '';
+        detailCheck.classList.remove('done');
+        detailStatus.textContent = '';
+        detailStatus.classList.remove('error');
+        detailDel.classList.remove('confirm');
+        detailDel.textContent = '×';
+        app.hidden = true;
+        addBar.hidden = true;
+        editor.hidden = true;
+        detail.hidden = false;
+      }
+
+      function exitDetail() {
+        detailTask = null;
+        detailOriginal = null;
+        detail.hidden = true;
+        app.hidden = false;
+        addBar.hidden = false;
+      }
+
+      function detailChanges() {
+        if (!detailTask || !detailOriginal) return null;
+        const fields = {};
+        const title = detailTitle.value.trim();
+        // An emptied title is treated as "no change": Google Tasks
+        // keeps the task, and update with an empty title is unsafe.
+        if (title && title !== detailOriginal.title) fields.title = title;
+        if (detailNotes.value !== detailOriginal.notes) fields.notes = detailNotes.value;
+        if (detailDue.value !== detailOriginal.due) {
+          fields.due = detailDue.value ? detailDue.value + 'T00:00:00.000Z' : '';
+        }
+        return Object.keys(fields).length ? fields : null;
+      }
+
+      function showDetailStatus(text, isError) {
+        detailStatus.textContent = text || '';
+        detailStatus.classList.toggle('error', !!isError);
+      }
+
+      async function closeDetail() {
+        if (!detailTask || detailSaving) return;
+        const fields = detailChanges();
+        if (!fields) {
+          exitDetail();
+          return;
+        }
+        detailSaving = true;
+        try {
+          await api('update', { taskId: detailTask.id, listId: currentListId, ...fields });
+          detailSaving = false;
+          exitDetail();
+          showToast('保存しました');
+          loadTasks();
+        } catch (err) {
+          detailSaving = false;
+          if (err.unauthorized) return backToSignIn('セッションが無効です。再度サインインしてください。');
+          // Stay on the detail view so the edits are not lost.
+          showDetailStatus('保存に失敗しました。', true);
+        }
+      }
+
+      $('detail-back').addEventListener('click', closeDetail);
+
+      detailCheck.addEventListener('click', async () => {
+        if (!detailTask || detailSaving) return;
+        detailSaving = true;
+        detailCheck.textContent = '✓';
+        detailCheck.classList.add('done');
+        try {
+          await api('complete', { taskId: detailTask.id, listId: currentListId });
+          detailSaving = false;
+          exitDetail();
+          showToast('完了しました');
+          loadTasks();
+        } catch (err) {
+          detailSaving = false;
+          detailCheck.textContent = '';
+          detailCheck.classList.remove('done');
+          if (err.unauthorized) return backToSignIn('セッションが無効です。再度サインインしてください。');
+          showDetailStatus('完了に失敗しました。', true);
+        }
+      });
+
+      detailDel.addEventListener('click', async () => {
+        if (!detailTask || detailSaving) return;
+        if (!detailDel.classList.contains('confirm')) {
+          detailDel.classList.add('confirm');
+          detailDel.textContent = '削除しますか？';
+          setTimeout(() => {
+            detailDel.classList.remove('confirm');
+            detailDel.textContent = '×';
+          }, 3000);
+          return;
+        }
+        detailSaving = true;
+        try {
+          await api('delete', { taskId: detailTask.id, listId: currentListId });
+          detailSaving = false;
+          exitDetail();
+          showToast('削除しました');
+          loadTasks();
+        } catch (err) {
+          detailSaving = false;
+          if (err.unauthorized) return backToSignIn('セッションが無効です。再度サインインしてください。');
+          showDetailStatus('削除に失敗しました。', true);
+        }
+      });
+
+      detailDue.addEventListener('input', () => {
+        detailDueClear.hidden = !detailDue.value;
+      });
+      detailDueClear.addEventListener('click', () => {
+        detailDue.value = '';
+        detailDueClear.hidden = true;
+      });
+
       async function loadTasks() {
         const seq = ++loadSeq;
         showStatus('読み込み中…');
@@ -518,6 +728,9 @@
         app.hidden = true;
         addBar.hidden = true;
         editor.hidden = true;
+        detail.hidden = true;
+        detailTask = null;
+        detailOriginal = null;
         gate.hidden = false;
         gateStatus.textContent = message || '';
         gateStatus.classList.toggle('error', Boolean(message));
