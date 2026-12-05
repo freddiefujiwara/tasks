@@ -65,6 +65,7 @@ class El {
     for (const fn of this._listeners[type] || []) await fn(ev);
   }
   focus() { this.focused = true; }
+  select() { this.selected = true; }
   find(pred) {
     if (pred(this)) return this;
     for (const child of this.children) {
@@ -80,7 +81,7 @@ class El {
   }
 }
 
-function loadPage(page, { pathname, search = '', hash = '', storage = {}, fetchHandler } = {}) {
+function loadPage(page, { pathname, search = '', hash = '', storage = {}, fetchHandler, clipboard, execCommand } = {}) {
   const html = readFileSync(page.file, 'utf8');
   const byId = {};
   for (const match of html.matchAll(/<(\w+)[^>]*\bid="([^"]+)"/g)) {
@@ -128,6 +129,7 @@ function loadPage(page, { pathname, search = '', hash = '', storage = {}, fetchH
     getElementById: id => byId[id] || null,
     createElement: tag => new El(tag),
     addEventListener() {},
+    execCommand,
     visibilityState: 'visible',
   };
   const windowListeners = {};
@@ -143,6 +145,7 @@ function loadPage(page, { pathname, search = '', hash = '', storage = {}, fetchH
     fetch,
     URL,
     URLSearchParams,
+    navigator: { clipboard },
     google,
     setTimeout: (fn, ms, ...args) => setTimeout(fn, Math.min(ms ?? 0, 5), ...args),
     clearTimeout,
@@ -1252,5 +1255,66 @@ for (const page of pages) {
     assert.equal(env.location.pathname, newListUrl);
     assert.match(env.byId['list-create-status'].textContent, /リスト一覧を確認/);
     assert.equal(env.byId['list-create-submit'].disabled, false);
+  });
+}
+
+for (const page of pages) {
+  const root = page.base + 'My%20Tasks';
+  const deep = root + '/t1';
+  const token = 'd'.repeat(64);
+  const storage = { [page.sessionKey]: storedSession('sess-share-ui') };
+  const fakeApi = seen => defaultHandler(body => {
+    seen.push(body);
+    return apiOk(body.action === 'issue_share_link' ? { ok: true, token, expiresAt: futureExpiry() }
+      : { ok: true, listId: '@default', lists: sampleLists, tasks: sampleTasks });
+  });
+
+  test(`${page.name}: copy page address without credentials or issuing a magic link`, async () => {
+    const copied = [], seen = [];
+    const env = loadPage(page, { pathname: root, storage, clipboard: { writeText: async value => copied.push(value) },
+      fetchHandler: fakeApi(seen) });
+    await tick();
+    env.applyLocation(root + '?v=123#not-for-copy');
+    await env.byId['list-copy-link'].fire('click');
+    await env.byId['tasks'].children[0].find(el => el.className === 'task-main').fire('click');
+    env.applyLocation(deep + '?v=456#not-for-copy');
+    await env.byId['detail-copy-link'].fire('click');
+    assert.deepEqual(copied, [env.location.origin + root, env.location.origin + deep]);
+    assert.equal(seen.some(body => body.action === 'issue_share_link'), false);
+    assert.equal(env.byId['toast'].textContent, 'URLをコピーしました');
+  });
+
+  test(`${page.name}: copy only the issued link, without automatically issuing or reissuing`, async () => {
+    const copied = [], seen = [];
+    const env = loadPage(page, { pathname: deep, storage, clipboard: { writeText: async value => copied.push(value) },
+      fetchHandler: fakeApi(seen) });
+    await tick();
+    await env.byId['detail-share'].fire('click');
+    assert.equal(env.byId['share-issued'].hidden, true);
+    await env.byId['share-copy'].fire('click');
+    assert.deepEqual(copied, []);
+    await env.byId['share-issue'].fire('click');
+    assert.equal(env.byId['share-issued'].hidden, false);
+    assert.match(env.byId['share-expiry'].textContent, /有効期限/);
+    await env.byId['share-copy'].fire('click');
+    assert.deepEqual(copied, [env.location.origin + deep + '#share=' + token]);
+    assert.equal(seen.filter(body => body.action === 'issue_share_link').length, 1);
+    await env.byId['share-close'].fire('click');
+    assert.equal(env.byId['share-issued'].hidden, true);
+    assert.equal(env.byId['share-url'].value, '');
+  });
+
+  test(`${page.name}: unsupported clipboard selects the issued URL and reports a copy failure`, async () => {
+    const seen = [];
+    let attempts = 0;
+    const env = loadPage(page, { pathname: root, storage, clipboard: { writeText: async () => { throw Error('blocked'); } },
+      execCommand: command => { assert.equal(command, 'copy'); attempts++; return false; }, fetchHandler: fakeApi(seen) });
+    await tick();
+    await env.byId['share-open'].fire('click');
+    await env.byId['share-issue'].fire('click');
+    await env.byId['share-copy'].fire('click');
+    assert.equal(attempts, 1);
+    assert.equal(env.byId['share-url'].selected, true);
+    assert.match(env.byId['share-status'].textContent, /長押し/);
   });
 }
