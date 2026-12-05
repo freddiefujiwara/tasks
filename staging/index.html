@@ -224,6 +224,20 @@
     #detail-status { font-size: 14px; color: var(--muted); min-height: 20px; padding: 4px 8px; }
     #detail-status.error { color: var(--error); }
 
+    /* Share link panel (same as /gmail) */
+    #share-open { color: var(--link); font-size: 14px; padding: 6px 8px; }
+    .share-title { font-size: 20px; margin: 8px; }
+    .share-note { color: var(--muted); font-size: 14px; margin: 0 8px 16px; }
+    .share-label { display: block; font-size: 14px; margin: 0 8px; }
+    #share-url {
+      width: 100%; margin-top: 6px; background: var(--surface-elevated);
+      border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px;
+    }
+    #share-status { font-size: 14px; color: var(--muted); min-height: 20px; padding: 4px 8px; }
+    #share-status.error { color: var(--error); }
+    .share-actions { display: flex; justify-content: flex-end; padding: 0 8px; }
+    #share-issue { background: var(--accent); color: #fff; font-weight: 600; border-radius: 999px; padding: 8px 18px; }
+
     #toast {
       position: fixed; left: 50%; transform: translateX(-50%);
       bottom: calc(84px + env(safe-area-inset-bottom)); z-index: 8;
@@ -256,6 +270,7 @@
       </button>
       <span class="spacer"></span>
       <button id="theme-toggle" class="icon-button" type="button" title="テーマ切り替え">◐</button>
+      <button id="share-open" type="button" title="共有リンク" hidden>共有リンク</button>
       <button id="sign-out" class="icon-button" type="button" title="サインアウト">⎋</button>
     </header>
     <div id="lists-panel" hidden></div>
@@ -264,6 +279,19 @@
     <div id="empty" hidden>
       <div class="big-check">✓</div>
       <div>タスクはありません</div>
+    </div>
+  </section>
+
+  <section id="share" class="view" hidden>
+    <div class="detail-bar">
+      <button id="share-close" class="icon-button" type="button" aria-label="戻る">←</button>
+    </div>
+    <h2 class="share-title">共有リンク</h2>
+    <p class="share-note">このリンクを開くと、Googleでログインしなくてもこの画面に入れます。有効期限は発行から1か月です。再発行すると、前のリンクは使えなくなります。</p>
+    <label class="share-label">リンク <input id="share-url" readonly></label>
+    <p id="share-status" role="status"></p>
+    <div class="share-actions">
+      <button id="share-issue" type="button">リンクを発行する</button>
     </div>
   </section>
 
@@ -336,7 +364,9 @@
         detailNotes = $('detail-notes'), detailDue = $('detail-due'),
         detailDueClear = $('detail-due-clear'), detailList = $('detail-list'),
         detailStatus = $('detail-status'), detailCheck = $('detail-check'),
-        detailDel = $('detail-del');
+        detailDel = $('detail-del'),
+        sharePanel = $('share'), shareUrl = $('share-url'),
+        shareStatus = $('share-status');
 
       // Theme: stored preference wins, otherwise dark (same as /asset).
       const storedTheme = localStorage.getItem(themeKey);
@@ -388,6 +418,22 @@
       }
       function dropStoredSession() {
         try { localStorage.removeItem(sessionKey); } catch {}
+      }
+
+      // A share link (#share=<token>, the same shape as /gmail and
+      // the other apps' temporary share links) signs in without
+      // Google. The token lives in the fragment, so it is never sent
+      // to a server as part of a page request.
+      const shareToken = (() => {
+        try {
+          const match = /^#share=([0-9a-f]{64})$/.exec(location.hash || '');
+          return match ? match[1] : null;
+        } catch { return null; }
+      })();
+
+      function formatDate(iso) {
+        const date = new Date(iso);
+        return Number.isNaN(date.getTime()) ? '' : date.toLocaleString('ja-JP');
       }
 
       let lists = [];
@@ -760,6 +806,7 @@
         gate.hidden = true;
         app.hidden = false;
         addBar.hidden = false;
+        $('share-open').hidden = false;
         currentListId = routeListId();
         loadTasks();
         checkUpdate();
@@ -772,6 +819,7 @@
         editor.hidden = true;
         detail.hidden = true;
         clearPendingDelete();
+        clearShare();
         detailTask = null;
         detailOriginal = null;
         gate.hidden = false;
@@ -779,6 +827,60 @@
         gateStatus.classList.toggle('error', Boolean(message));
       }
       $('sign-out').addEventListener('click', () => backToSignIn());
+
+      // Share link panel and sign-in, the same flow as /gmail: the
+      // signed-in owner issues a link from here, and an incoming
+      // #share= token is exchanged for a normal session at boot.
+      function clearShare() {
+        sharePanel.hidden = true;
+        $('share-open').hidden = true;
+        shareUrl.value = '';
+        shareStatus.textContent = '';
+        shareStatus.classList.remove('error');
+      }
+      $('share-open').addEventListener('click', () => {
+        app.hidden = true;
+        addBar.hidden = true;
+        sharePanel.hidden = false;
+      });
+      $('share-close').addEventListener('click', () => {
+        sharePanel.hidden = true;
+        app.hidden = false;
+        addBar.hidden = false;
+      });
+      $('share-issue').addEventListener('click', async () => {
+        if (!sessionToken) return;
+        shareStatus.textContent = '発行中…';
+        shareStatus.classList.remove('error');
+        try {
+          const result = await postJson({ token: sessionToken, action: 'issue_share_link' });
+          if (result?.ok === true && typeof result.token === 'string') {
+            shareUrl.value = location.origin + appBase + '#share=' + result.token;
+            shareStatus.textContent = '発行しました。有効期限は ' + formatDate(result.expiresAt) + ' までです。';
+          } else {
+            shareStatus.textContent = '発行できませんでした。';
+            shareStatus.classList.add('error');
+          }
+        } catch {
+          shareStatus.textContent = '発行できませんでした。';
+          shareStatus.classList.add('error');
+        }
+      });
+
+      async function enterWithShare() {
+        gateStatus.textContent = '共有リンクでログインを確認中…';
+        gateStatus.classList.remove('error');
+        try {
+          const issued = await postJson({ action: 'validate_share', share_token: shareToken });
+          if (issued?.ok !== true || typeof issued.sessionToken !== 'string') return false;
+          sessionToken = issued.sessionToken;
+          saveSession(issued.sessionToken, issued.expiresAt);
+          try { history.replaceState(null, '', location.pathname + (location.search || '')); } catch {}
+          gateStatus.textContent = '';
+          enterApp();
+          return true;
+        } catch { return false; }
+      }
 
       async function onGoogleCredential(response) {
         if (typeof response?.credential !== 'string' || !response.credential) return;
@@ -849,13 +951,24 @@
         }
       });
 
-      const stored = readStoredSession();
-      if (stored) {
-        sessionToken = stored.sessionToken;
-        enterApp();
-      } else {
-        dropStoredSession();
+      async function boot() {
+        if (shareToken) {
+          const entered = await enterWithShare();
+          if (entered) return;
+        }
+        const stored = readStoredSession();
+        if (stored) {
+          sessionToken = stored.sessionToken;
+          enterApp();
+        } else {
+          dropStoredSession();
+        }
+        if (shareToken) {
+          gateStatus.textContent = '共有リンクが無効か、期限が切れています。';
+          gateStatus.classList.add('error');
+        }
       }
+      boot();
       initGoogle();
       window.addEventListener('load', initGoogle);
     })();
