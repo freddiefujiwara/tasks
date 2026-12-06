@@ -1,32 +1,43 @@
 # tasks
 
-tasks-gas のフロントエンド。Google Tasks をスマホ向け Web UI で読み書きする、ビルド不要の静的ページ（index.html 単体）。
+This is the web app for tasks-gas. It lets you read and edit Google Tasks on your phone. It is a static site with one `index.html` file and no build step.
 
-- 本番: https://freddiefujiwara.com/tasks/
-- ステージング: https://freddiefujiwara.com/tasks/staging/
-- 認証は Google ログイン（/gmail と同方式）。tasks-gas の auth で発行された30日セッションを、この端末の localStorage にだけ保存する（本番／ステージングでキーは別）
-- 共有リンク（マジックリンク）も /gmail と同方式。サインイン中の画面から「共有リンク」でリンク（#share=<トークン>、有効期限1か月）を発行でき、開いた側はログインなしで validate_share により通常セッションへ交換して入る。再発行すると前のリンクは失効する。共有セッションは発行者本人と同じ権限（読み書き可）
-- タスク行をタップすると詳細画面が開き、タイトル・メモ・期限を編集できる（戻ると自動保存。期限はクリアも可能）
-- リストは `/tasks/My%20Tasks`、詳細は `/tasks/My%20Tasks/<task-id>`、新規は `/tasks/My%20Tasks/-/new` から直接開ける。
-- リスト切替メニューの「新しいリストを作成」から名前を入力し、完了するとそのリストが開く。作成画面は `/tasks/My%20Tasks/-/new-list` から直接開ける。
-- リスト下部の「完了」を開いて、完了済みタスクのチェックを外すと未完了に戻る。開いた状態は `/tasks/My%20Tasks/-/completed` から再表示できる。
-- 共有リンクの発行画面は `/tasks/My%20Tasks/-/share`。詳細からも発行でき、認証後は元のリストやタスクが開く。トークンは URL のフラグメントにだけ置き、読み取り後にアドレスから除く。共有権限はそのリストやタスクに限定されない。
-- リスト・詳細の鎖アイコンはログインが必要な通常URLをコピーする。「共有リンク」で発行した一時URLは、発行後に「URLをコピー」からコピーできる。
-- 同名・予約名のリストはリスト ID で区別する。従来の `/tasks/l/<listId>` と `/tasks/#share=…` も利用できる。GitHub Pages の `404.html` が深いパスを本番・ステージングそれぞれの入口に戻す。
-- 既定リストの正確な名前と、一覧にない完了済みタスクなどの詳細には、tasks-gas の `listId` 応答および認証済み `get` API が必要。
-- 新しい版の配信は /asset と同じ仕組み（ビルドIDをページに埋め込み、再取得して差分があれば更新バナーを出す）
-- 色は /asset のパレット（既定はダーク、端末の設定としてライトに切替可）
+- Production: https://freddiefujiwara.com/tasks/
+- Staging: https://freddiefujiwara.com/tasks/staging/
 
-## 開発
+## Sign in and share access
+
+- Sign in with Google, just as you do in /gmail. The tasks-gas `auth` endpoint creates a 30-day session. The app stores it only in the device's localStorage, with different keys for production and staging.
+- While signed in, use **共有リンク** (Share link) to create a link with `#share=<トークン>`. It lasts for one month. The person who opens it can use it without signing in to Google. The app exchanges the token for a normal session with `validate_share`. Creating a new link turns off the old one. Anyone who uses the link has the same read and write access as the person who created it. Access is not limited to the list or task in the URL.
+- The share screen is at `/tasks/My%20Tasks/-/share`. You can also create a share link from a task's detail screen. Once the link opens a session, the app shows the original list or task. The token stays in the URL fragment and the app removes it from the address after reading it.
+- The chain icon on a list or task copies its normal URL, which requires sign-in. To copy a temporary share link after creating it, use **URLをコピー** (Copy URL).
+
+## Lists and tasks
+
+- Tap a task to edit its title, notes, or due date. The app saves when you go back. You can also clear the due date.
+- Open a list at `/tasks/My%20Tasks`, a task at `/tasks/My%20Tasks/<task-id>`, or the new task screen at `/tasks/My%20Tasks/-/new`.
+- In the list menu, choose **新しいリストを作成** (Create a new list), enter a name, and finish. The new list opens. You can also open this form at `/tasks/My%20Tasks/-/new-list`.
+- At the bottom of a list, open **完了** (Completed) and clear a completed task's check box to mark it incomplete. To open the list with that section expanded, use `/tasks/My%20Tasks/-/completed`.
+- The app uses list IDs to tell apart lists with the same name and lists with reserved names. The old `/tasks/l/<listId>` and `/tasks/#share=…` links still work. The GitHub Pages `404.html` routes deep links to the correct production or staging app.
+- To get the exact name of the default list, the app needs the `listId` from tasks-gas. To open a task that is not in the current list, such as a completed task, it needs the signed-in `get` API.
+
+## Updates and colors
+
+- The app checks for new versions the same way as /asset. It reads the build ID from the page again and shows an update banner if the ID changes.
+- It uses the /asset colors. Dark mode is the default. You can switch to light mode on your device.
+
+## Development
 
 ```sh
-node --test test/tasks.test.cjs   # 単体テスト（DOMスタブ）
+node --test test/tasks.test.cjs   # Run unit tests with DOM stubs
 ```
 
-デプロイは GitHub Pages（pages.yml）。main への push でテスト後に公開される。
+The GitHub Pages workflow (`pages.yml`) runs tests and then publishes on pushes to main.
 
-### サブタスク
+### Subtasks
 
-Google タスクに親がある行は、親の下に字下げして表示します。兄弟は Google の並び順を使い、一覧に親がいない子は非表示にせずリスト直下に出します。タスク詳細から子を追加でき、既存タスクの親も変更できます。「リスト直下」は親の解除です。詳細URLは変更されません。
+If a Google task has a parent, the app indents it under that parent. It uses Google's order for tasks with the same parent. If the parent is not in the list, the child still appears at the top level.
 
-変更操作を表示するには、先に `tasks-gas` のサブタスク対応版を対象環境にデプロイしてください。
+You can add a child task from the task's detail screen or change the parent of an existing task. Choose **リスト直下** (Top level) to remove the parent. The task's detail URL does not change.
+
+Before these controls can appear, deploy a version of `tasks-gas` with subtask support to the same environment.
