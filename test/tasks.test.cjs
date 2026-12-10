@@ -223,6 +223,57 @@ for (const page of pages) {
     assert.ok(seen.some(b => b.action === 'list'));
   });
 
+  test(`${page.name}: the gate hides the Google button and shows loading while signing in`, async () => {
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    const api = async body => {
+      if (body.action === 'auth') {
+        await gate;
+        return apiOk({ ok: true, sessionToken: 'sess-2', expiresAt: futureExpiry() });
+      }
+      return apiOk({ ok: true, lists: sampleLists, tasks: [] });
+    };
+    const { byId, gis } = loadPage(page, { fetchHandler: defaultHandler(api) });
+    assert.equal(byId['google-button'].hidden, false);
+    assert.equal(byId['gate-loading'].hidden, true);
+    const pending = gis.config.callback({ credential: 'id-token-2' });
+    await tick();
+    assert.equal(byId['google-button'].hidden, true);
+    assert.equal(byId['gate-loading'].hidden, false);
+    release();
+    await pending;
+    await tick();
+    assert.equal(byId['gate'].hidden, true);
+  });
+
+  test(`${page.name}: the gate shows the button again after a rejected sign-in`, async () => {
+    const api = async () => apiOk({ ok: false, error: 'unauthorized' });
+    const { byId, gis } = loadPage(page, { fetchHandler: defaultHandler(api) });
+    await gis.config.callback({ credential: 'id-token-bad' });
+    await tick();
+    assert.equal(byId['google-button'].hidden, false);
+    assert.equal(byId['gate-loading'].hidden, true);
+  });
+
+  test(`${page.name}: a share link shows loading, not the Google button, while it is checked`, async () => {
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    const api = async body => {
+      if (body.action === 'validate_share') {
+        await gate;
+        return apiOk({ ok: true, sessionToken: 'sess-3', expiresAt: futureExpiry() });
+      }
+      return apiOk({ ok: true, lists: sampleLists, tasks: [] });
+    };
+    const { byId } = loadPage(page, { hash: '#share=' + 'a'.repeat(64), fetchHandler: defaultHandler(api) });
+    await tick();
+    assert.equal(byId['google-button'].hidden, true);
+    assert.equal(byId['gate-loading'].hidden, false);
+    release();
+    await tick();
+    assert.equal(byId['gate'].hidden, true);
+  });
+
   test(`${page.name}: a rejected sign-in stays on the gate`, async () => {
     const api = async () => apiOk({ ok: false, error: 'unauthorized' });
     const { byId, store, gis } = loadPage(page, { fetchHandler: defaultHandler(api) });
