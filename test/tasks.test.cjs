@@ -124,11 +124,12 @@ function loadPage(page, { pathname, search = '', hash = '', storage = {}, fetchH
   };
   const google = { accounts: { id: gis } };
   const documentElement = new El('html');
+  const documentListeners = {};
   const document = {
     documentElement,
     getElementById: id => byId[id] || null,
     createElement: tag => new El(tag),
-    addEventListener() {},
+    addEventListener(type, fn) { (documentListeners[type] ||= []).push(fn); },
     execCommand,
     visibilityState: 'visible',
   };
@@ -157,7 +158,7 @@ function loadPage(page, { pathname, search = '', hash = '', storage = {}, fetchH
   });
   const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
   runInContext(script, context);
-  return { byId, store, location, history, fetchCalls, windowListeners, gis, applyLocation };
+  return { byId, store, location, history, fetchCalls, windowListeners, documentListeners, gis, applyLocation };
 }
 
 const tick = () => new Promise(resolve => setTimeout(resolve, 15));
@@ -356,12 +357,75 @@ for (const page of pages) {
     const del = row.find(el => el.classList.contains('del'));
     await del.fire('click');
     assert.equal(seen.some(b => b.action === 'delete'), false);
-    assert.equal(del.textContent, '削除しますか？');
+    assert.equal(del.textContent, '削除を確定');
     await del.fire('click');
     await tick();
     const call = seen.find(b => b.action === 'delete');
     assert.equal(call.taskId, 't2');
     assert.equal(byId['tasks'].children.length, 1);
+  });
+
+  test(`${page.name}: cancel and re-open keep the task, confirmed delete survives reload`, async () => {
+    const items = new Map(sampleTasks.map(item => [item.id, item]));
+    const storage = { [page.sessionKey]: storedSession('sess') };
+    const seen = [];
+    const api = async body => {
+      seen.push(body);
+      if (body.action === 'list') return apiOk({ ok: true, lists: sampleLists, tasks: [...items.values()] });
+      if (body.action === 'delete' && body.listId === '@default') {
+        return apiOk({ ok: items.delete(body.taskId) });
+      }
+      return apiOk({ ok: false, error: 'unexpected action' });
+    };
+    const boot = () => loadPage(page, { storage, fetchHandler: defaultHandler(api) });
+    const first = boot();
+    await tick();
+    const button = first.byId['tasks'].children[1].find(el => el.classList.contains('del'));
+    await button.fire('click');
+    assert.equal(button.getAttribute('aria-label'), '削除を確定: ' + sampleTasks[1].title);
+    for (const fn of first.documentListeners.keydown) fn({ key: 'Escape', preventDefault() {} });
+    assert.equal(button.getAttribute('aria-label'), '削除');
+    assert.equal(seen.filter(item => item.action === 'delete').length, 0);
+    const second = boot();
+    await tick();
+    assert.equal(second.byId['tasks'].children.length, 2);
+    const confirm = second.byId['tasks'].children[1].find(el => el.classList.contains('del'));
+    await confirm.fire('click');
+    await confirm.fire('click');
+    const third = boot();
+    await tick();
+    assert.equal(third.byId['tasks'].children.length, 1);
+    assert.equal(third.byId['tasks'].children[0].find(el => el.className === 'task-title').textContent, sampleTasks[0].title);
+    assert.deepEqual(seen.filter(item => item.action === 'delete').map(item => item.taskId), ['t2']);
+  });
+
+  test(`${page.name}: a pending or denied delete cannot remove the row or send a duplicate request`, async () => {
+    let finish;
+    const pending = new Promise(resolve => { finish = resolve; });
+    let deleteCalls = 0;
+    const api = async body => {
+      if (body.action === 'list') return apiOk({ ok: true, lists: sampleLists, tasks: sampleTasks });
+      if (body.action === 'delete') { deleteCalls++; return pending; }
+      return apiOk({ ok: false, error: 'unexpected action' });
+    };
+    const { byId } = loadPage(page, {
+      storage: { [page.sessionKey]: storedSession('sess') },
+      fetchHandler: defaultHandler(api),
+    });
+    await tick();
+    const button = byId['tasks'].children[0].find(el => el.classList.contains('del'));
+    await button.fire('click');
+    const attempt = button.fire('click');
+    assert.equal(button.disabled, true);
+    assert.equal(button.textContent, '削除中…');
+    await button.fire('click');
+    assert.equal(deleteCalls, 1);
+    finish(apiOk({ ok: false, error: 'backend rejected delete' }));
+    await attempt;
+    assert.equal(byId['tasks'].children.length, 2);
+    assert.equal(byId['status'].textContent, '削除に失敗しました。');
+    assert.equal(byId['toast'].textContent, '');
+    assert.equal(button.disabled, false);
   });
 
   test(`${page.name}: delete confirmation is keyed by task ID, not by row position`, async () => {
@@ -379,12 +443,12 @@ for (const page of pages) {
     const delOf = index => byId['tasks'].children[index].find(el => el.classList.contains('del'));
     // Arm the second row (t2): only t2's button shows the confirmation.
     await delOf(1).fire('click');
-    assert.equal(delOf(1).textContent, '削除しますか？');
+    assert.equal(delOf(1).textContent, '削除を確定');
     assert.equal(delOf(0).textContent, '×');
     // Arming another row moves the confirmation to that task and
     // disarms the first one — the state follows the task ID.
     await delOf(0).fire('click');
-    assert.equal(delOf(0).textContent, '削除しますか？');
+    assert.equal(delOf(0).textContent, '削除を確定');
     assert.equal(delOf(1).textContent, '×');
     assert.equal(seen.some(b => b.action === 'delete'), false);
     // The confirming tap deletes the armed task (t1), never t2.
@@ -422,7 +486,7 @@ for (const page of pages) {
     // task: the list re-renders with t3 first, so t1 takes over t2's
     // old position and t2 moves to the third row.
     await delOf(1).fire('click');
-    assert.equal(delOf(1).textContent, '削除しますか？');
+    assert.equal(delOf(1).textContent, '削除を確定');
     await byId['add-open'].fire('click');
     byId['editor-title'].value = '新しいタスク';
     await byId['editor'].fire('submit');
@@ -439,7 +503,7 @@ for (const page of pages) {
     // it — it must not delete that task.
     await delOf(1).fire('click');
     assert.equal(seen.some(b => b.action === 'delete'), false);
-    assert.equal(delOf(1).textContent, '削除しますか？');
+    assert.equal(delOf(1).textContent, '削除を確定');
   });
 
   test(`${page.name}: no delete confirmation survives a completed delete`, async () => {
@@ -468,7 +532,7 @@ for (const page of pages) {
     // ...and a single tap on it only arms it, deleting nothing more.
     await delOf(0).fire('click');
     assert.equal(seen.filter(b => b.action === 'delete').length, 1);
-    assert.equal(delOf(0).textContent, '削除しますか？');
+    assert.equal(delOf(0).textContent, '削除を確定');
   });
 
   test(`${page.name}: the detail delete confirmation belongs to the open task only`, async () => {
@@ -489,7 +553,7 @@ for (const page of pages) {
     // Arm the delete in t1's detail, then leave without confirming.
     await openDetailAt(0);
     await byId['detail-del'].fire('click');
-    assert.equal(byId['detail-del'].textContent, '削除しますか？');
+    assert.equal(byId['detail-del'].textContent, '削除を確定');
     await byId['detail-back'].fire('click');
     // In t2's detail the button starts disarmed...
     await openDetailAt(1);

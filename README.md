@@ -41,3 +41,19 @@ If a Google task has a parent, the app indents it under that parent. It uses Goo
 You can add a child task from the task's detail screen or change the parent of an existing task. Choose **リスト直下** (Top level) to remove the parent. The task's detail URL does not change.
 
 Before these controls can appear, deploy a version of `tasks-gas` with subtask support to the same environment.
+
+### Verify deletion against a dedicated staging test account
+
+The automated suite uses an in-memory Tasks service and makes no requests to
+Google. Before releasing a deletion change, also run this check with the
+staging frontend and a staging GAS deployment backed by a dedicated test
+Google account. The staging URL alone does not guarantee data isolation.
+Do not use My Tasks, a personal list, or a share link with production access.
+
+1. Open a test-only list and add one disposable task with a unique title.
+2. Press Delete once. The button must say **削除を確定**. Press Escape, reload
+   the page, and confirm that the task is still there.
+3. Press Delete, then **削除を確定**. After success, reload both the app
+   and the same list in Google Tasks. The disposable task must stay gone.
+4. If the delete request fails, verify that the row stays visible, the app
+   shows a failure, and does not claim that the task was deleted.
