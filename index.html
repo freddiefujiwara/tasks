@@ -627,51 +627,74 @@
         return data;
       }
 
-      const listRoute = (listId = currentListId) => ({
-        listId: listId === defaultListId ? '@default' : listId, taskId: '', view: 'list',
-      });
-      const reservedListNames = new Set([
-        'staging', '-', 'index.html', '404.html', 'manifest.webmanifest',
-        'favicon.svg', 'icon-180.png', 'icon-192.png', 'icon-512.png', 'icon-maskable-512.png', 'l',
-      ]);
+      // The route codec is pure: history and session effects stay in the app
+      // controller. Keep it inline so the static pages need no build step.
+      function createTaskRouteCodec(basePath) {
+        const reservedListNames = new Set([
+          'staging', '-', 'index.html', '404.html', 'manifest.webmanifest',
+          'favicon.svg', 'icon-180.png', 'icon-192.png', 'icon-512.png', 'icon-maskable-512.png', 'l',
+        ]);
+        const actionViews = new Set(['new', 'new-list', 'completed', 'share']);
+        const canonicalListId = (id, defaultId) => id === defaultId ? '@default' : id;
+        const list = (id, defaultId) => ({ listId: canonicalListId(id, defaultId), taskId: '', view: 'list' });
 
-      function readRoute(path = location.pathname) {
-        if (path === appBase.slice(0, -1)) path += '/';
-        if (!path.startsWith(appBase)) return null;
-        const rest = path.slice(appBase.length).replace(/\/$/, '');
-        if (!rest) return listRoute('@default');
-        try {
-          const parts = rest.split('/').map(decodeURIComponent);
-          if (parts.some(part => !part || part === '.' || part === '..')) return null;
-          const byId = parts[0] === 'l';
-          const key = parts[byId ? 1 : 0];
-          if (!key) return null;
-          const tail = parts.slice(byId ? 2 : 1);
-          const route = { listId: byId ? key : '', listName: byId ? '' : key, taskId: '', view: 'list' };
-          if (!tail.length) return route;
-          if (tail.length === 1) return { ...route, taskId: tail[0], view: 'detail' };
-          if (tail[0] !== '-') return null;
-          if (tail[1] === 'new' && tail.length === 2) return { ...route, view: 'new' };
-          if (tail[1] === 'new-list' && tail.length === 2) return { ...route, view: 'new-list' };
-          if (tail[1] === 'completed' && tail.length === 2) return { ...route, view: 'completed' };
-          if (tail[1] === 'share' && tail.length <= 3) return { ...route, taskId: tail[2] || '', view: 'share' };
-        } catch { /* Invalid percent escapes are not a list name. */ }
-        return null;
+        function uniqueListWithTitle(lists, title) {
+          const matches = lists.filter(item => item.title === title);
+          return matches.length === 1 ? matches[0] : null;
+        }
+
+        function parse(path) {
+          if (path === basePath.slice(0, -1)) path += '/';
+          if (!path.startsWith(basePath)) return null;
+          const rest = path.slice(basePath.length).replace(/\/$/, '');
+          if (!rest) return list('@default', '@default');
+          try {
+            const parts = rest.split('/').map(decodeURIComponent);
+            if (parts.some(part => !part || part === '.' || part === '..')) return null;
+            const byId = parts[0] === 'l';
+            const key = parts[byId ? 1 : 0];
+            if (!key) return null;
+            const tail = parts.slice(byId ? 2 : 1);
+            const route = { listId: byId ? key : '', listName: byId ? '' : key, taskId: '', view: 'list' };
+            if (!tail.length) return route;
+            if (tail.length === 1) return { ...route, taskId: tail[0], view: 'detail' };
+            const [marker, action, taskId] = tail;
+            if (marker !== '-' || !actionViews.has(action)) return null;
+            if (action === 'share' && tail.length <= 3) return { ...route, taskId: taskId || '', view: action };
+            if (tail.length === 2) return { ...route, view: action };
+          } catch { /* Invalid percent escapes are not a list name. */ }
+          return null;
+        }
+
+        function format(route, lists, defaultId) {
+          const id = route.listId === '@default' ? defaultId : route.listId;
+          const title = lists.find(item => item.id === id)?.title || '';
+          const useName = title && title !== '.' && title !== '..' &&
+            !reservedListNames.has(title.toLowerCase()) && uniqueListWithTitle(lists, title);
+          const base = useName ? basePath + encodeURIComponent(title)
+            : route.listId === '@default' && route.view === 'list' ? basePath : basePath + 'l/' + encodeURIComponent(route.listId);
+          let tail = '';
+          if (actionViews.has(route.view)) {
+            tail = '-/' + route.view;
+            if (route.view === 'share' && route.taskId) tail += '/' + encodeURIComponent(route.taskId);
+          } else if (route.taskId) {
+            tail = encodeURIComponent(route.taskId);
+          }
+          return tail ? base.replace(/\/$/, '') + '/' + tail : base;
+        }
+
+        function resolveListName(route, lists, defaultId) {
+          const match = uniqueListWithTitle(lists, route.listName);
+          return match ? { ...route, listId: canonicalListId(match.id, defaultId) } : null;
+        }
+
+        return { list, parse, format, resolveListName };
       }
 
-      function routePath(route) {
-        const id = route.listId === '@default' ? defaultListId : route.listId;
-        const title = lists.find(list => list.id === id)?.title || '';
-        const useName = title && title !== '.' && title !== '..' &&
-          !reservedListNames.has(title.toLowerCase()) && lists.filter(list => list.title === title).length === 1;
-        const base = useName ? appBase + encodeURIComponent(title)
-          : route.listId === '@default' && route.view === 'list' ? appBase : appBase + 'l/' + encodeURIComponent(route.listId);
-        const tail = route.view === 'new-list' ? '-/new-list'
-          : route.view === 'completed' ? '-/completed' : route.view === 'new' ? '-/new' : route.view === 'share'
-          ? '-/share' + (route.taskId ? '/' + encodeURIComponent(route.taskId) : '')
-          : route.taskId ? encodeURIComponent(route.taskId) : '';
-        return tail ? base.replace(/\/$/, '') + '/' + tail : base;
-      }
+      const taskRoutes = createTaskRouteCodec(appBase);
+      const listRoute = (listId = currentListId) => taskRoutes.list(listId, defaultListId);
+      const readRoute = (path = location.pathname) => taskRoutes.parse(path);
+      const routePath = route => taskRoutes.format(route, lists, defaultListId);
 
       function canonicalize(route, replace) {
         const path = routePath(route);
@@ -1395,8 +1418,8 @@
               lists = defaultData.lists || [];
               defaultListId = defaultData.listId || lists.find(l => l.id === '@default')?.id || defaultListId;
             }
-            const matches = lists.filter(l => l.title === route.listName);
-            if (missingRoute || matches.length !== 1) {
+            const resolved = taskRoutes.resolveListName(route, lists, defaultListId);
+            if (missingRoute || !resolved) {
               if (defaultData) visibleTasks = defaultData.tasks || [];
               else if (currentListId !== '@default') {
                 defaultData = await api('list', { listId: '@default' });
@@ -1410,7 +1433,7 @@
               showStatus('指定されたリストが見つかりません。', true);
               return;
             }
-            route = { ...route, listId: matches[0].id === defaultListId ? '@default' : matches[0].id };
+            route = resolved;
           }
           const previous = currentListId;
           currentListId = route.listId;
