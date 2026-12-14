@@ -742,16 +742,21 @@
       let pendingDeleteTimer = 0;
       const deleteButtons = new Map();
 
+      function syncDeleteButton(btn, armed, label, deleting = false) {
+        btn.classList.toggle('confirm', armed && !deleting);
+        const text = deleting ? '削除中…' : armed ? '削除を確定' : '×';
+        btn.textContent = text;
+        btn.setAttribute('aria-label', armed || deleting ? text + ': ' + label : '削除');
+        btn.disabled = deleting;
+      }
+
       function syncDeleteButtons() {
-        for (const [id, btn] of deleteButtons) {
-          const armed = pendingDeleteId === id;
-          btn.classList.toggle('confirm', armed);
-          btn.textContent = armed ? '削除しますか？' : '×';
+        for (const [id, { button, title }] of deleteButtons) {
+          syncDeleteButton(button, pendingDeleteId === id, title, button.disabled);
         }
         if (detailTask) {
-          const armed = pendingDeleteId === detailTask.id;
-          detailDel.classList.toggle('confirm', armed);
-          detailDel.textContent = armed ? '削除しますか？' : '×';
+          syncDeleteButton(detailDel, pendingDeleteId === detailTask.id,
+            detailTask.title || '(無題)', detailDel.disabled);
         }
       }
 
@@ -771,9 +776,16 @@
           pendingDeleteTimer = 0;
           pendingDeleteId = null;
           syncDeleteButtons();
-        }, 3000);
+        }, 15000);
         syncDeleteButtons();
       }
+
+      document.addEventListener('keydown', event => {
+        if (event.key === 'Escape' && pendingDeleteId) {
+          event.preventDefault();
+          clearPendingDelete();
+        }
+      });
 
       // The API returns a flat array. A filtered/missing parent must not hide its children.
       // Track ids while traversing so even a malformed cycle cannot drop or duplicate rows.
@@ -857,8 +869,9 @@
         del.className = 'del';
         del.textContent = '×';
         del.setAttribute('aria-label', '削除');
-        deleteButtons.set(task.id, del);
+        deleteButtons.set(task.id, { button: del, title: task.title || '(無題)' });
         del.addEventListener('click', () => {
+          if (del.disabled) return;
           if (pendingDeleteId !== task.id) {
             armPendingDelete(task.id);
             return;
@@ -866,7 +879,7 @@
           // Clear first: the armed state must never outlive the
           // delete it belongs to.
           clearPendingDelete();
-          removeTask(task, li);
+          return removeTask(task, li, del);
         });
         check.addEventListener('click', () => completed
           ? reopenRow(task, check)
@@ -907,8 +920,11 @@
         }
       }
 
-      async function removeTask(task, li) {
+      async function removeTask(task, li, button) {
         const listId = currentListId;
+        const fromCompleted = activeRoute?.view === 'completed';
+        const title = task.title || '(無題)';
+        syncDeleteButton(button, false, title, true);
         const hasChildren = [...visibleTasks, ...completedTasks].some(t => t.parent === task.id);
         try {
           await api('delete', { taskId: task.id, listId });
@@ -926,9 +942,11 @@
           showToast('削除しました');
         } catch (err) {
           if (err.unauthorized) return backToSignIn('セッションが無効です。再度サインインしてください。');
-          showStatus('削除に失敗しました。', true);
+          if (currentListId !== listId) return;
+          if (fromCompleted) showCompletedStatus('削除に失敗しました。', true);
+          else showStatus('削除に失敗しました。', true);
         } finally {
-          clearPendingDelete();
+          syncDeleteButton(button, false, title);
         }
       }
 
@@ -1144,15 +1162,19 @@
       });
 
       detailDel.addEventListener('click', async () => {
-        if (!detailTask || detailSaving) return;
+        if (!detailTask || detailSaving || detailDel.disabled) return;
         if (pendingDeleteId !== detailTask.id) {
           armPendingDelete(detailTask.id);
           return;
         }
         clearPendingDelete();
         detailSaving = true;
+        const target = detailTask;
+        const title = target.title || '(無題)';
+        syncDeleteButton(detailDel, false, title, true);
         try {
-          await api('delete', { taskId: detailTask.id, listId: currentListId });
+          await api('delete', { taskId: target.id, listId: currentListId });
+          if (detailTask !== target) return;
           detailSaving = false;
           const route = detailParent();
           exitDetail();
@@ -1162,7 +1184,9 @@
         } catch (err) {
           detailSaving = false;
           if (err.unauthorized) return backToSignIn('セッションが無効です。再度サインインしてください。');
-          showDetailStatus('削除に失敗しました。', true);
+          if (detailTask === target) showDetailStatus('削除に失敗しました。', true);
+        } finally {
+          syncDeleteButton(detailDel, false, detailTask?.title || '(無題)');
         }
       });
 
