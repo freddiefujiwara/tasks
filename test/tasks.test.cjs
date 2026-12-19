@@ -81,7 +81,7 @@ class El {
   }
 }
 
-function loadPage(page, { pathname, search = '', hash = '', storage = {}, fetchHandler, clipboard, execCommand } = {}) {
+function loadPage(page, { pathname, search = '', hash = '', storage = {}, fetchHandler, clipboard, execCommand, modelContext, navigatorModelContext } = {}) {
   const html = readFileSync(page.file, 'utf8');
   const byId = {};
   for (const match of html.matchAll(/<(\w+)[^>]*\bid="([^"]+)"/g)) {
@@ -132,6 +132,7 @@ function loadPage(page, { pathname, search = '', hash = '', storage = {}, fetchH
     addEventListener(type, fn) { (documentListeners[type] ||= []).push(fn); },
     execCommand,
     visibilityState: 'visible',
+    ...(modelContext ? { modelContext } : {}),
   };
   const windowListeners = {};
   const context = createContext({
@@ -146,8 +147,9 @@ function loadPage(page, { pathname, search = '', hash = '', storage = {}, fetchH
     fetch,
     URL,
     URLSearchParams,
-    navigator: { clipboard },
+    navigator: { clipboard, ...(navigatorModelContext ? { modelContext: navigatorModelContext } : {}) },
     google,
+    AbortController,
     setTimeout: (fn, ms, ...args) => setTimeout(fn, Math.min(ms ?? 0, 5), ...args),
     clearTimeout,
     window: {
@@ -1557,5 +1559,178 @@ for (const page of pages) {
     await byId['completed-more'].fire('click');
     assert.deepEqual(rows.children.map(r => r.find(e => e.className === 'task-title').textContent), ['Parent', 'Child']);
     assert.equal(rows.children[1].classList.contains('subtask'), true);
+  });
+}
+
+// WebMCP: read-only tools for AI agents in the browser.
+function fakeModelContext() {
+  return {
+    tools: [],
+    options: [],
+    registerTool(tool, options) { this.tools.push(tool); this.options.push(options); },
+  };
+}
+function loadWebMcpHelper(page) {
+  const html = readFileSync(page.file, 'utf8');
+  const source = html.match(/\/\/ webmcp:helper:start([\s\S]*?)\/\/ webmcp:helper:end/)[1];
+  const warnings = [];
+  const context = createContext({ AbortController, console: { warn: (...args) => warnings.push(args) } });
+  const helper = runInContext(`${source}\n;({ getModelContext, registerWebMcpTools })`, context);
+  return { ...helper, warnings };
+}
+// Results come from the page's vm realm; compare them as plain JSON.
+const plain = value => JSON.parse(JSON.stringify(value));
+const toolNames = ['list_task_lists', 'list_tasks', 'get_task', 'list_completed_tasks'];
+
+for (const page of pages) {
+  test(`${page.name}: WebMCP helper does nothing when the browser has no modelContext`, () => {
+    const { getModelContext, registerWebMcpTools } = loadWebMcpHelper(page);
+    assert.equal(getModelContext({ document: {}, navigator: {} }), null);
+    assert.equal(getModelContext({ document: { modelContext: {} } }), null);
+    assert.equal(registerWebMcpTools([{ name: 'x' }], { scope: { document: {}, navigator: {} } }), null);
+  });
+
+  test(`${page.name}: WebMCP helper prefers document.modelContext, then navigator`, () => {
+    const { getModelContext } = loadWebMcpHelper(page);
+    const fromDocument = fakeModelContext();
+    const fromNavigator = fakeModelContext();
+    assert.equal(getModelContext({ document: { modelContext: fromDocument }, navigator: { modelContext: fromNavigator } }), fromDocument);
+    assert.equal(getModelContext({ document: {}, navigator: { modelContext: fromNavigator } }), fromNavigator);
+  });
+
+  test(`${page.name}: WebMCP helper registers every tool and unregisters through abort`, () => {
+    const { registerWebMcpTools, warnings } = loadWebMcpHelper(page);
+    const mc = fakeModelContext();
+    const outer = new AbortController();
+    const failing = { name: 'bad' };
+    mc.registerTool = function (tool, options) {
+      if (tool === failing) throw new Error('nope');
+      this.tools.push(tool); this.options.push(options);
+    };
+    const controller = registerWebMcpTools([{ name: 'a' }, failing, { name: 'b' }], { scope: { document: { modelContext: mc } }, signal: outer.signal });
+    assert.deepEqual(mc.tools.map(t => t.name), ['a', 'b']);
+    assert.equal(warnings.length, 1);
+    assert.equal(mc.options[0].signal.aborted, false);
+    outer.abort();
+    assert.equal(controller.signal.aborted, true);
+    assert.equal(mc.options[1].signal.aborted, true);
+    const already = new AbortController();
+    already.abort();
+    const mc2 = fakeModelContext();
+    assert.equal(registerWebMcpTools([{ name: 'c' }], { scope: { navigator: { modelContext: mc2 } }, signal: already.signal }).signal.aborted, true);
+  });
+
+  test(`${page.name}: WebMCP helper logs a rejected async registration`, async () => {
+    const { registerWebMcpTools, warnings } = loadWebMcpHelper(page);
+    const mc = { registerTool: () => Promise.reject(new Error('later')) };
+    registerWebMcpTools([{ name: 'a' }], { scope: { document: { modelContext: mc } } });
+    await tick();
+    assert.equal(warnings.length, 1);
+    assert.equal(warnings[0][1], 'a');
+  });
+
+  test(`${page.name}: the page registers read-only WebMCP tools on startup`, async () => {
+    const mc = fakeModelContext();
+    loadPage(page, { modelContext: mc, fetchHandler: defaultHandler(async () => apiOk({ ok: true, lists: [], tasks: [] })) });
+    assert.deepEqual(mc.tools.map(t => t.name), toolNames);
+    for (const tool of mc.tools) {
+      assert.equal(tool.annotations.readOnlyHint, true);
+      assert.equal(tool.inputSchema.type, 'object');
+      assert.equal(typeof tool.description, 'string');
+    }
+    const fromNavigator = fakeModelContext();
+    loadPage(page, { navigatorModelContext: fromNavigator, fetchHandler: defaultHandler(async () => apiOk({ ok: true })) });
+    assert.equal(fromNavigator.tools.length, toolNames.length);
+  });
+
+  test(`${page.name}: WebMCP tools return an error when not signed in`, async () => {
+    const mc = fakeModelContext();
+    const { fetchCalls } = loadPage(page, { modelContext: mc, fetchHandler: defaultHandler(async () => apiOk({ ok: true })) });
+    for (const tool of mc.tools) {
+      const result = await tool.execute({ task_id: 't1' });
+      assert.match(result.error, /Not signed in/);
+    }
+    assert.equal(fetchCalls.filter(c => c.url.includes('script.google.com')).length, 0);
+  });
+
+  test(`${page.name}: WebMCP tools read lists, tasks, one task and completed tasks without writing`, async () => {
+    const mc = fakeModelContext();
+    const seen = [];
+    const longNotes = 'x'.repeat(1500);
+    const api = async body => {
+      seen.push(body);
+      assert.equal(body.token, 'sess-1');
+      if (body.action === 'list') {
+        return apiOk({
+          ok: true, listId: 'real-default', lists: [{ id: 'real-default', title: 'My Tasks' }, { id: 'list-b', title: '買い物' }],
+          tasks: body.listId === 'list-b'
+            ? [{ id: 'b1', title: '卵', notes: longNotes, status: 'needsAction', parent: 'b0' }]
+            : [...sampleTasks, ...Array.from({ length: 30 }, (_, i) => ({ id: `n${i}`, title: `Task ${i}`, status: 'needsAction' }))],
+        });
+      }
+      if (body.action === 'get') {
+        return apiOk({ ok: true, task: body.taskId === 't9' ? { id: 't9', title: '古い', status: 'completed', completed: '2026-12-01T00:00:00.000Z' } : null });
+      }
+      if (body.action === 'completed') {
+        return apiOk({ ok: true, tasks: [{ id: 'c1', title: '済', status: 'completed' }, { id: 'c2', title: 'not done', status: 'needsAction' }], nextPageToken: body.pageToken ? '' : 'p2' });
+      }
+      throw new Error('unexpected action ' + body.action);
+    };
+    loadPage(page, { modelContext: mc, storage: { [page.sessionKey]: storedSession('sess-1') }, fetchHandler: defaultHandler(api) });
+    await tick();
+    const tool = name => mc.tools.find(t => t.name === name);
+
+    const lists = plain(await tool('list_task_lists').execute({}));
+    assert.equal(lists.default_list_id, 'real-default');
+    assert.deepEqual(lists.lists, [
+      { id: 'real-default', title: 'My Tasks', is_default: true },
+      { id: 'list-b', title: '買い物', is_default: false },
+    ]);
+
+    const all = plain(await tool('list_tasks').execute({}));
+    assert.equal(all.list_id, 'real-default');
+    assert.equal(all.list_title, 'My Tasks');
+    assert.equal(all.total, 32);
+    assert.equal(all.tasks.length, 20);
+    assert.deepEqual(all.tasks[0], { id: 't1', title: '牛乳を買う', status: 'needsAction', notes: 'メモ1\n2行目', due: '2026-12-06T00:00:00.000Z' });
+    assert.equal((await tool('list_tasks').execute({ limit: 500 })).tasks.length, 32);
+    assert.equal((await tool('list_tasks').execute({ limit: 3 })).tasks.length, 3);
+    const filtered = await tool('list_tasks').execute({ query: 'メモ1' });
+    assert.deepEqual(filtered.tasks.map(t => t.id), ['t1']);
+    const other = await tool('list_tasks').execute({ list_id: 'list-b' });
+    assert.equal(other.list_title, '買い物');
+    assert.equal(other.tasks[0].parent_id, 'b0');
+    assert.equal(other.tasks[0].notes.length, 1001);
+
+    const one = plain(await tool('get_task').execute({ task_id: 't9' }));
+    assert.deepEqual(one.task, { id: 't9', title: '古い', status: 'completed', completed: '2026-12-01T00:00:00.000Z' });
+    assert.match((await tool('get_task').execute({ task_id: 'missing' })).error, /not found/);
+    assert.match((await tool('get_task').execute({})).error, /task_id/);
+
+    const done = plain(await tool('list_completed_tasks').execute({ list_id: 'list-b' }));
+    assert.deepEqual(done, { tasks: [{ id: 'c1', title: '済', status: 'completed' }], next_page_token: 'p2' });
+    const more = await tool('list_completed_tasks').execute({ page_token: 'p2' });
+    assert.equal(more.next_page_token, null);
+
+    const writes = seen.filter(b => !['list', 'get', 'completed'].includes(b.action));
+    assert.deepEqual(writes, []);
+    assert.ok(seen.some(b => b.action === 'completed' && b.listId === 'list-b'));
+    assert.ok(seen.some(b => b.action === 'completed' && b.pageToken === 'p2'));
+  });
+
+  test(`${page.name}: WebMCP tools report expired sessions and failures as errors`, async () => {
+    const mc = fakeModelContext();
+    let mode = 'ok';
+    const api = async () => {
+      if (mode === 'unauthorized') return apiOk({ ok: false, error: 'unauthorized' });
+      if (mode === 'broken') return apiOk({ ok: false, error: 'boom' });
+      return apiOk({ ok: true, lists: sampleLists, tasks: [] });
+    };
+    loadPage(page, { modelContext: mc, storage: { [page.sessionKey]: storedSession('sess-1') }, fetchHandler: defaultHandler(api) });
+    await tick();
+    mode = 'unauthorized';
+    for (const tool of mc.tools) assert.match((await tool.execute({ task_id: 't1' })).error, /expired/);
+    mode = 'broken';
+    for (const tool of mc.tools) assert.match((await tool.execute({ task_id: 't1' })).error, /boom/);
   });
 }

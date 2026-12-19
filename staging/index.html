@@ -1765,6 +1765,191 @@
         }
       });
 
+      // WebMCP: let AI agents in the browser call this page's features as tools,
+      // instead of clicking through the screen. Same helper as the other apps
+      // (kept inline so the static pages need no build step or extra file).
+      //
+      // The API is still an origin trial in Chrome and keeps changing
+      // (https://developer.chrome.com/docs/ai/webmcp/updates). This helper:
+      // - uses document.modelContext (Chrome 150+) and falls back to
+      //   navigator.modelContext (older builds),
+      // - does nothing at all when neither exists, so normal browsers are unaffected,
+      // - unregisters through an AbortSignal (unregisterTool() was removed in Chrome 148).
+      // webmcp:helper:start
+      function getModelContext(scope = globalThis) {
+        const fromDocument = scope && scope.document && scope.document.modelContext;
+        const fromNavigator = scope && scope.navigator && scope.navigator.modelContext;
+        const modelContext = fromDocument || fromNavigator;
+        return modelContext && typeof modelContext.registerTool === 'function' ? modelContext : null;
+      }
+
+      function registerWebMcpTools(tools, { scope = globalThis, signal } = {}) {
+        const modelContext = getModelContext(scope);
+        if (!modelContext) return null;
+        const controller = new AbortController();
+        if (signal) {
+          if (signal.aborted) controller.abort();
+          else signal.addEventListener('abort', () => controller.abort(), { once: true });
+        }
+        for (const tool of tools) {
+          try {
+            const pending = modelContext.registerTool(tool, { signal: controller.signal });
+            if (pending && typeof pending.catch === 'function') {
+              pending.catch((error) => console.warn('[webmcp] could not register', tool.name, error));
+            }
+          } catch (error) {
+            console.warn('[webmcp] could not register', tool.name, error);
+          }
+        }
+        return controller;
+      }
+      // webmcp:helper:end
+
+      // Read-only WebMCP tools. They reuse the signed-in session and the
+      // existing tasks-gas actions (list / get / completed); they never
+      // write, and they do not change what the screen shows.
+      function createWebMcpTools() {
+        const notSignedIn = { error: 'Not signed in. Sign in on the page (Google or a share link) first.' };
+        const clip = (text, max) => {
+          const value = typeof text === 'string' ? text : '';
+          return value.length > max ? value.slice(0, max) + '…' : value;
+        };
+        const clampLimit = value => {
+          const n = Math.floor(Number(value));
+          return Number.isFinite(n) && n > 0 ? Math.min(n, 100) : 20;
+        };
+        const listIdOf = input => (typeof input?.list_id === 'string' && input.list_id.trim()) || '@default';
+        const failure = (err, what) => ({
+          error: err && err.unauthorized
+            ? 'The session has expired. Sign in on the page again.'
+            : `Could not load ${what}: ${(err && err.message) || 'request failed'}`,
+        });
+        const compactTask = task => {
+          const out = { id: task.id, title: clip(task.title, 300), status: task.status || 'needsAction' };
+          if (task.notes) out.notes = clip(task.notes, 1000);
+          if (task.due) out.due = task.due;
+          if (task.completed) out.completed = task.completed;
+          if (task.parent) out.parent_id = task.parent;
+          return out;
+        };
+        const listSchema = {
+          type: 'string',
+          description: 'Task list ID from list_task_lists. Defaults to "@default" (the default list).',
+        };
+        const limitSchema = { type: 'integer', minimum: 1, maximum: 100, default: 20, description: 'Maximum number of tasks to return.' };
+
+        return [
+          {
+            name: 'list_task_lists',
+            description: 'List the Google Tasks lists of the signed-in user: id and title of each list, and which one is the default.',
+            inputSchema: { type: 'object', properties: {} },
+            annotations: { readOnlyHint: true },
+            async execute() {
+              if (!sessionToken) return notSignedIn;
+              try {
+                const data = await api('list', { listId: '@default' });
+                const defaultId = data.listId || '';
+                return {
+                  default_list_id: defaultId || '@default',
+                  lists: (data.lists || []).map(item => ({
+                    id: item.id,
+                    title: clip(item.title, 200),
+                    is_default: item.id === '@default' || (!!defaultId && item.id === defaultId),
+                  })),
+                };
+              } catch (err) {
+                return failure(err, 'the task lists');
+              }
+            },
+          },
+          {
+            name: 'list_tasks',
+            description: 'List the open (not completed) tasks in one task list, in Google order. Optional text filter on title and notes.',
+            inputSchema: {
+              type: 'object',
+              properties: {
+                list_id: listSchema,
+                query: { type: 'string', description: 'Only tasks whose title or notes contain this text (case-insensitive).' },
+                limit: limitSchema,
+              },
+            },
+            annotations: { readOnlyHint: true, untrustedContentHint: true },
+            async execute(input = {}) {
+              if (!sessionToken) return notSignedIn;
+              const listId = listIdOf(input);
+              try {
+                const data = await api('list', { listId });
+                const resolvedId = listId === '@default' ? (data.listId || '@default') : listId;
+                const query = typeof input.query === 'string' ? input.query.trim().toLowerCase() : '';
+                const matching = (data.tasks || []).filter(task => task && task.id && (!query ||
+                  `${task.title || ''}\n${task.notes || ''}`.toLowerCase().includes(query)));
+                const limit = clampLimit(input.limit);
+                return {
+                  list_id: resolvedId,
+                  list_title: clip((data.lists || []).find(item => item.id === resolvedId)?.title || '', 200),
+                  total: matching.length,
+                  tasks: matching.slice(0, limit).map(compactTask),
+                };
+              } catch (err) {
+                return failure(err, 'the tasks');
+              }
+            },
+          },
+          {
+            name: 'get_task',
+            description: 'Get one task by ID (title, notes, due date, status, parent), including completed tasks.',
+            inputSchema: {
+              type: 'object',
+              properties: {
+                task_id: { type: 'string', description: 'Task ID from list_tasks or list_completed_tasks.' },
+                list_id: listSchema,
+              },
+              required: ['task_id'],
+            },
+            annotations: { readOnlyHint: true, untrustedContentHint: true },
+            async execute(input = {}) {
+              if (!sessionToken) return notSignedIn;
+              const taskId = typeof input.task_id === 'string' ? input.task_id.trim() : '';
+              if (!taskId) return { error: 'task_id is required.' };
+              try {
+                const result = await api('get', { listId: listIdOf(input), taskId });
+                if (!result.task || result.task.id !== taskId) return { error: 'Task not found.' };
+                return { task: compactTask(result.task) };
+              } catch (err) {
+                return failure(err, 'the task');
+              }
+            },
+          },
+          {
+            name: 'list_completed_tasks',
+            description: 'List completed tasks in one task list, one page at a time. Pass next_page_token back as page_token for more.',
+            inputSchema: {
+              type: 'object',
+              properties: {
+                list_id: listSchema,
+                page_token: { type: 'string', description: 'next_page_token from a previous call.' },
+                limit: limitSchema,
+              },
+            },
+            annotations: { readOnlyHint: true, untrustedContentHint: true },
+            async execute(input = {}) {
+              if (!sessionToken) return notSignedIn;
+              const pageToken = typeof input.page_token === 'string' ? input.page_token : '';
+              try {
+                const data = await api('completed', { listId: listIdOf(input), ...(pageToken ? { pageToken } : {}) });
+                const done = (data.tasks || []).filter(task => task && task.id && task.status === 'completed');
+                return {
+                  tasks: done.slice(0, clampLimit(input.limit)).map(compactTask),
+                  next_page_token: data.nextPageToken || null,
+                };
+              } catch (err) {
+                return failure(err, 'the completed tasks');
+              }
+            },
+          },
+        ];
+      }
+
       async function boot() {
         const hasShare = Boolean(readShareToken());
         if (hasShare && await acceptShare()) return;
@@ -1785,6 +1970,7 @@
       boot();
       initGoogle();
       window.addEventListener('load', initGoogle);
+      registerWebMcpTools(createWebMcpTools());
     })();
   </script>
 </body>

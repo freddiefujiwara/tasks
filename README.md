@@ -26,6 +26,19 @@ This is the web app for tasks-gas. It lets you read and edit Google Tasks on you
 - The app checks for new versions the same way as /asset. It reads the build ID from the page again and shows an update banner if the ID changes.
 - It uses the /asset colors. Dark mode is the default. You can switch to light mode on your device.
 
+## WebMCP (tools for AI agents)
+
+The page registers read-only [WebMCP](https://developer.chrome.com/docs/ai/webmcp) tools, so an AI agent in the browser can read your tasks without clicking through the screen. They use the session you already signed in with and the existing tasks-gas actions. They never add, change, complete, or delete anything.
+
+| Tool | Returns |
+| --- | --- |
+| `list_task_lists` | Your task lists (ID, title, and which one is the default) |
+| `list_tasks` | Open tasks in one list, with an optional text filter and a limit (default 20, max 100) |
+| `get_task` | One task by ID, including completed tasks |
+| `list_completed_tasks` | Completed tasks in one list, one page at a time |
+
+WebMCP is a Chrome origin trial. The tools only appear in Chrome with the WebMCP flag turned on, or after an origin-trial token is added to the page. Other browsers are not affected. If you are not signed in, each tool returns `{ "error": "..." }`.
+
 ## Development
 
 ```sh
