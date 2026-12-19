@@ -1562,7 +1562,7 @@ for (const page of pages) {
   });
 }
 
-// WebMCP: read-only tools for AI agents in the browser.
+// WebMCP: tools for AI agents in the browser.
 function fakeModelContext() {
   return {
     tools: [],
@@ -1581,6 +1581,8 @@ function loadWebMcpHelper(page) {
 // Results come from the page's vm realm; compare them as plain JSON.
 const plain = value => JSON.parse(JSON.stringify(value));
 const toolNames = ['list_task_lists', 'list_tasks', 'get_task', 'list_completed_tasks'];
+const writeToolNames = ['add_task', 'update_task', 'complete_task', 'reopen_task', 'delete_task', 'create_list'];
+const writeActions = ['add', 'update', 'complete', 'reopen', 'delete', 'create_list', 'move'];
 
 for (const page of pages) {
   test(`${page.name}: WebMCP helper does nothing when the browser has no modelContext`, () => {
@@ -1629,25 +1631,26 @@ for (const page of pages) {
     assert.equal(warnings[0][1], 'a');
   });
 
-  test(`${page.name}: the page registers read-only WebMCP tools on startup`, async () => {
+  test(`${page.name}: the page registers read and write WebMCP tools on startup`, async () => {
     const mc = fakeModelContext();
     loadPage(page, { modelContext: mc, fetchHandler: defaultHandler(async () => apiOk({ ok: true, lists: [], tasks: [] })) });
-    assert.deepEqual(mc.tools.map(t => t.name), toolNames);
+    assert.deepEqual(mc.tools.map(t => t.name), [...toolNames, ...writeToolNames]);
     for (const tool of mc.tools) {
-      assert.equal(tool.annotations.readOnlyHint, true);
+      assert.equal(tool.annotations.readOnlyHint, toolNames.includes(tool.name));
+      assert.equal(tool.annotations.destructiveHint === true, tool.name === 'delete_task');
       assert.equal(tool.inputSchema.type, 'object');
       assert.equal(typeof tool.description, 'string');
     }
     const fromNavigator = fakeModelContext();
     loadPage(page, { navigatorModelContext: fromNavigator, fetchHandler: defaultHandler(async () => apiOk({ ok: true })) });
-    assert.equal(fromNavigator.tools.length, toolNames.length);
+    assert.equal(fromNavigator.tools.length, toolNames.length + writeToolNames.length);
   });
 
   test(`${page.name}: WebMCP tools return an error when not signed in`, async () => {
     const mc = fakeModelContext();
     const { fetchCalls } = loadPage(page, { modelContext: mc, fetchHandler: defaultHandler(async () => apiOk({ ok: true })) });
     for (const tool of mc.tools) {
-      const result = await tool.execute({ task_id: 't1' });
+      const result = await tool.execute({ task_id: 't1', title: 'x', notes: 'y' });
       assert.match(result.error, /Not signed in/);
     }
     assert.equal(fetchCalls.filter(c => c.url.includes('script.google.com')).length, 0);
@@ -1728,9 +1731,108 @@ for (const page of pages) {
     };
     loadPage(page, { modelContext: mc, storage: { [page.sessionKey]: storedSession('sess-1') }, fetchHandler: defaultHandler(api) });
     await tick();
+    const input = { task_id: 't1', title: 'x' };
     mode = 'unauthorized';
-    for (const tool of mc.tools) assert.match((await tool.execute({ task_id: 't1' })).error, /expired/);
+    for (const tool of mc.tools) assert.match((await tool.execute(input)).error, /expired/);
     mode = 'broken';
-    for (const tool of mc.tools) assert.match((await tool.execute({ task_id: 't1' })).error, /boom/);
+    for (const tool of mc.tools) assert.match((await tool.execute(input)).error, /boom/);
+  });
+
+  test(`${page.name}: WebMCP write tools add, update, complete, reopen and delete tasks and create lists`, async () => {
+    const mc = fakeModelContext();
+    const seen = [];
+    const api = async body => {
+      seen.push(body);
+      assert.equal(body.token, 'sess-1');
+      if (body.action === 'add') return apiOk({ ok: true, task: { id: 'new-1' } });
+      if (body.action === 'create_list') return apiOk({ ok: true, list: { id: 'list-c', title: '旅行' } });
+      return apiOk({ ok: true, listId: '@default', lists: sampleLists, tasks: sampleTasks });
+    };
+    loadPage(page, { modelContext: mc, storage: { [page.sessionKey]: storedSession('sess-1') }, fetchHandler: defaultHandler(api) });
+    await tick();
+    const tool = name => mc.tools.find(t => t.name === name);
+    const writes = () => seen.filter(b => writeActions.includes(b.action)).map(({ token, ...rest }) => rest);
+
+    seen.length = 0;
+    const added = plain(await tool('add_task').execute({ title: ' 牛乳 ', notes: ' 2本 ', due: '2026-12-31', list_id: 'list-b', parent_id: 'p1' }));
+    assert.deepEqual(added, { ok: true, task: { id: 'new-1', title: '牛乳', notes: '2本', parent_id: 'p1', due: '2026-12-31T00:00:00.000Z' }, list_id: 'list-b' });
+    assert.deepEqual(writes(), [
+      { action: 'add', title: '牛乳', notes: '2本', listId: 'list-b', parent: 'p1' },
+      { action: 'update', taskId: 'new-1', listId: 'list-b', due: '2026-12-31T00:00:00.000Z' },
+    ]);
+
+    seen.length = 0;
+    const plainAdd = plain(await tool('add_task').execute({ title: 'Duetが作業中' }));
+    assert.deepEqual(plainAdd, { ok: true, task: { id: 'new-1', title: 'Duetが作業中' }, list_id: '@default' });
+    assert.deepEqual(writes(), [{ action: 'add', title: 'Duetが作業中', listId: '@default' }]);
+
+    seen.length = 0;
+    assert.match((await tool('add_task').execute({ title: '  ' })).error, /title/);
+    assert.match((await tool('add_task').execute({ title: 'x', due: '12/31' })).error, /due/);
+    assert.match((await tool('add_task').execute({ title: 'x', due: '2026-02-30' })).error, /due/);
+    assert.match((await tool('update_task').execute({ task_id: 't1', title: ' ' })).error, /empty/);
+    assert.match((await tool('update_task').execute({ task_id: 't1' })).error, /at least one/);
+    assert.match((await tool('update_task').execute({ title: 'x' })).error, /task_id/);
+    for (const name of ['complete_task', 'reopen_task', 'delete_task']) {
+      assert.match((await tool(name).execute({})).error, /task_id/);
+    }
+    assert.match((await tool('create_list').execute({ title: '' })).error, /title/);
+    assert.deepEqual(writes(), []);
+
+    const updated = plain(await tool('update_task').execute({ task_id: 't1', title: '新しい題', notes: '', due: '' }));
+    assert.deepEqual(updated, { ok: true, updated: 't1', list_id: '@default', changed: ['title', 'notes', 'due'] });
+    assert.deepEqual(plain(await tool('complete_task').execute({ task_id: 't2' })), { ok: true, completed: 't2', list_id: '@default' });
+    assert.deepEqual(plain(await tool('reopen_task').execute({ task_id: 't9', list_id: 'list-b' })), { ok: true, reopened: 't9', list_id: 'list-b' });
+    assert.deepEqual(plain(await tool('delete_task').execute({ task_id: 't2' })), { ok: true, deleted: 't2', list_id: '@default' });
+    assert.deepEqual(plain(await tool('create_list').execute({ title: ' 旅行 ' })), { ok: true, list: { id: 'list-c', title: '旅行' } });
+    assert.deepEqual(writes(), [
+      { action: 'update', taskId: 't1', listId: '@default', title: '新しい題', notes: '', due: '' },
+      { action: 'complete', taskId: 't2', listId: '@default' },
+      { action: 'reopen', taskId: 't9', listId: 'list-b' },
+      { action: 'delete', taskId: 't2', listId: '@default' },
+      { action: 'create_list', title: '旅行' },
+    ]);
+    // The open list is reloaded so the screen shows the change.
+    await tick();
+    assert.ok(seen.some(b => b.action === 'list'));
+  });
+
+  test(`${page.name}: WebMCP write tools only write with the session saved on this device`, async () => {
+    const mc = fakeModelContext();
+    const seen = [];
+    let switchAfterAdd = false;
+    let env;
+    const api = async body => {
+      seen.push(body);
+      if (body.action === 'add') {
+        if (switchAfterAdd) env.store.set(page.sessionKey, storedSession('someone-else'));
+        return apiOk({ ok: true, task: { id: 'new-1' } });
+      }
+      return apiOk({ ok: true, listId: '@default', lists: sampleLists, tasks: [] });
+    };
+    env = loadPage(page, { modelContext: mc, storage: { [page.sessionKey]: storedSession('sess-1') }, fetchHandler: defaultHandler(api) });
+    await tick();
+    const tool = name => mc.tools.find(t => t.name === name);
+    const writes = () => seen.filter(b => writeActions.includes(b.action));
+    const input = { task_id: 't1', title: 'x' };
+
+    // Another session was saved on this device (for example another share link in another tab).
+    env.store.set(page.sessionKey, storedSession('sess-2'));
+    for (const name of writeToolNames) assert.match((await tool(name).execute(input)).error, /session changed or ended/);
+    // The saved session has expired.
+    env.store.set(page.sessionKey, JSON.stringify({ sessionToken: 'sess-1', expiresAt: new Date(Date.now() - 1000).toISOString() }));
+    for (const name of writeToolNames) assert.match((await tool(name).execute(input)).error, /session changed or ended/);
+    // Signed out elsewhere: nothing saved any more.
+    env.store.delete(page.sessionKey);
+    for (const name of writeToolNames) assert.match((await tool(name).execute(input)).error, /session changed or ended/);
+    assert.deepEqual(writes(), []);
+
+    // The session changes while add_task waits: the due date is not written with it.
+    env.store.set(page.sessionKey, storedSession('sess-1'));
+    switchAfterAdd = true;
+    const result = plain(await tool('add_task').execute({ title: 'x', due: '2026-12-31' }));
+    assert.equal(result.ok, true);
+    assert.match(result.warning, /session changed/);
+    assert.deepEqual(writes().map(b => [b.action, b.token]), [['add', 'sess-1']]);
   });
 }

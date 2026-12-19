@@ -1805,9 +1805,9 @@
       }
       // webmcp:helper:end
 
-      // Read-only WebMCP tools. They reuse the signed-in session and the
-      // existing tasks-gas actions (list / get / completed); they never
-      // write, and they do not change what the screen shows.
+      // WebMCP tools. They reuse the signed-in session and the existing
+      // tasks-gas actions. The read tools (list / get / completed) never
+      // write; the write tools come from createWebMcpWriteTools below.
       function createWebMcpTools() {
         const notSignedIn = { error: 'Not signed in. Sign in on the page (Google or a share link) first.' };
         const clip = (text, max) => {
@@ -1944,6 +1944,212 @@
                 };
               } catch (err) {
                 return failure(err, 'the completed tasks');
+              }
+            },
+          },
+          // Write tools. They work only while you are signed in on this
+          // page, with Google or with a share link, and they act as that
+          // session. Right before every request, each call checks that
+          // the session is still the one saved on this device and has
+          // not expired, so a call never writes after you sign out,
+          // switch to another link, or the session runs out.
+          ...createWebMcpWriteTools({ listIdOf, listSchema }),
+        ];
+      }
+
+      function createWebMcpWriteTools({ listIdOf, listSchema }) {
+        const notSignedIn = { error: 'Not signed in. Sign in on the page (Google or a share link) first.' };
+        const sessionEnded = { error: 'The session changed or ended. Sign in on the page again.' };
+        const sessionChanged = () => {
+          const err = new Error('session changed');
+          err.sessionChanged = true;
+          return err;
+        };
+        // The session this page is signed in with, if it is still the one
+        // saved on this device and has not expired. Otherwise ''.
+        const currentSession = () => {
+          if (!sessionToken) return '';
+          const stored = readStoredSession();
+          return stored && stored.sessionToken === sessionToken ? sessionToken : '';
+        };
+        // api() sends the page's sessionToken, which is checked here in the
+        // same tick, so the request always goes out with `session`.
+        const write = (session, action, fields) => {
+          if (!session || currentSession() !== session) return Promise.reject(sessionChanged());
+          return api(action, fields);
+        };
+        const failure = (err, what) => ({
+          error: err && err.sessionChanged
+            ? sessionEnded.error
+            : err && err.unauthorized
+              ? 'The session has expired. Sign in on the page again.'
+              : `Could not ${what}: ${(err && err.message) || 'request failed'}`,
+        });
+        const text = value => typeof value === 'string' ? value : '';
+        const taskIdOf = input => text(input?.task_id).trim();
+        // undefined: leave the due date as it is. '': clear it.
+        // null: the value is not a date.
+        const dueOf = value => {
+          if (value === undefined) return undefined;
+          if (value === null || value === '') return '';
+          const match = typeof value === 'string' && /^(\d{4})-(\d{2})-(\d{2})$/.exec(value.trim());
+          if (!match) return null;
+          const date = new Date(`${match[0]}T00:00:00.000Z`);
+          return !Number.isNaN(date.getTime()) && date.toISOString().startsWith(match[0])
+            ? `${match[0]}T00:00:00.000Z` : null;
+        };
+        const badDue = { error: 'due must be a date like "2026-12-31", or "" to clear it.' };
+        // Show the change on screen when a list is open; detail and edit
+        // screens are left alone so typing there is not lost.
+        const refreshScreen = session => {
+          if (sessionToken !== session || !activeRoute || !['list', 'completed'].includes(activeRoute.view)) return;
+          Promise.resolve(loadTasks(activeRoute)).catch(() => {});
+        };
+        const taskOnly = {
+          type: 'object',
+          properties: {
+            task_id: { type: 'string', description: 'Task ID from list_tasks, list_completed_tasks or add_task.' },
+            list_id: listSchema,
+          },
+          required: ['task_id'],
+        };
+        const dueSchema = { type: 'string', description: 'Due date as YYYY-MM-DD. Google Tasks keeps only the date.' };
+        const simple = (name, action, description, done, annotations = {}) => ({
+          name,
+          description,
+          inputSchema: taskOnly,
+          annotations: { readOnlyHint: false, ...annotations },
+          async execute(input = {}) {
+            const session = currentSession();
+            if (!session) return sessionToken ? sessionEnded : notSignedIn;
+            const taskId = taskIdOf(input);
+            if (!taskId) return { error: 'task_id is required.' };
+            const listId = listIdOf(input);
+            try {
+              await write(session, action, { taskId, listId });
+              refreshScreen(session);
+              return { ok: true, [done]: taskId, list_id: listId };
+            } catch (err) {
+              return failure(err, `${action} the task`);
+            }
+          },
+        });
+
+        return [
+          {
+            name: 'add_task',
+            description: 'Add a task to a task list as the signed-in user. Optional notes, due date and parent task (to add it as a subtask).',
+            inputSchema: {
+              type: 'object',
+              properties: {
+                title: { type: 'string', description: 'Task title.' },
+                notes: { type: 'string', description: 'Notes for the task.' },
+                due: dueSchema,
+                list_id: listSchema,
+                parent_id: { type: 'string', description: 'ID of an open task in the same list. The new task becomes its subtask.' },
+              },
+              required: ['title'],
+            },
+            annotations: { readOnlyHint: false },
+            async execute(input = {}) {
+              const session = currentSession();
+              if (!session) return sessionToken ? sessionEnded : notSignedIn;
+              const title = text(input.title).trim();
+              if (!title) return { error: 'title is required.' };
+              const notes = text(input.notes).trim();
+              const due = dueOf(input.due);
+              if (due === null) return badDue;
+              const parent = text(input.parent_id).trim();
+              const listId = listIdOf(input);
+              let result;
+              try {
+                result = await write(session, 'add', { title, ...(notes ? { notes } : {}), listId, ...(parent ? { parent } : {}) });
+              } catch (err) {
+                return failure(err, 'add the task');
+              }
+              refreshScreen(session);
+              const id = text(result && result.task && result.task.id);
+              const added = { ok: true, task: { id: id || null, title }, list_id: listId };
+              if (notes) added.task.notes = notes;
+              if (parent) added.task.parent_id = parent;
+              if (!due) return added;
+              if (!id) return { ...added, warning: 'Added the task, but could not set the due date (no task ID came back).' };
+              try {
+                await write(session, 'update', { taskId: id, listId, due });
+                added.task.due = due;
+                refreshScreen(session);
+                return added;
+              } catch (err) {
+                return { ...added, warning: 'Added the task, but ' + failure(err, 'set the due date').error };
+              }
+            },
+          },
+          {
+            name: 'update_task',
+            description: 'Change the title, notes or due date of a task as the signed-in user. Fields you leave out stay as they are.',
+            inputSchema: {
+              type: 'object',
+              properties: {
+                task_id: taskOnly.properties.task_id,
+                list_id: listSchema,
+                title: { type: 'string', description: 'New title. It cannot be empty.' },
+                notes: { type: 'string', description: 'New notes. "" clears them.' },
+                due: { type: 'string', description: 'New due date as YYYY-MM-DD, or "" to clear it.' },
+              },
+              required: ['task_id'],
+            },
+            annotations: { readOnlyHint: false },
+            async execute(input = {}) {
+              const session = currentSession();
+              if (!session) return sessionToken ? sessionEnded : notSignedIn;
+              const taskId = taskIdOf(input);
+              if (!taskId) return { error: 'task_id is required.' };
+              const fields = {};
+              if (input.title !== undefined) {
+                const title = text(input.title).trim();
+                if (!title) return { error: 'title cannot be empty.' };
+                fields.title = title;
+              }
+              if (input.notes !== undefined) fields.notes = text(input.notes);
+              const due = dueOf(input.due);
+              if (due === null) return badDue;
+              if (due !== undefined) fields.due = due;
+              if (!Object.keys(fields).length) return { error: 'Give at least one of title, notes or due.' };
+              const listId = listIdOf(input);
+              try {
+                await write(session, 'update', { taskId, listId, ...fields });
+                refreshScreen(session);
+                return { ok: true, updated: taskId, list_id: listId, changed: Object.keys(fields) };
+              } catch (err) {
+                return failure(err, 'update the task');
+              }
+            },
+          },
+          simple('complete_task', 'complete', 'Mark a task as completed as the signed-in user.', 'completed'),
+          simple('reopen_task', 'reopen', 'Mark a completed task as not completed again, as the signed-in user.', 'reopened'),
+          simple('delete_task', 'delete', 'Delete a task as the signed-in user. This cannot be undone.', 'deleted', { destructiveHint: true }),
+          {
+            name: 'create_list',
+            description: 'Create a new task list as the signed-in user.',
+            inputSchema: {
+              type: 'object',
+              properties: { title: { type: 'string', description: 'Name of the new list.' } },
+              required: ['title'],
+            },
+            annotations: { readOnlyHint: false },
+            async execute(input = {}) {
+              const session = currentSession();
+              if (!session) return sessionToken ? sessionEnded : notSignedIn;
+              const title = text(input.title).trim();
+              if (!title) return { error: 'title is required.' };
+              try {
+                const result = await write(session, 'create_list', { title });
+                const list = result && result.list;
+                if (!list || !list.id) return { error: 'Could not create the list: no list came back.' };
+                refreshScreen(session);
+                return { ok: true, list: { id: list.id, title: text(list.title) || title } };
+              } catch (err) {
+                return failure(err, 'create the list');
               }
             },
           },
