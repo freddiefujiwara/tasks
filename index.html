@@ -749,11 +749,14 @@
         if (!listsPanel.hidden) renderLists();
       });
 
+      // Due dates are calendar dates stored as UTC midnight
+      // (YYYY-MM-DDT00:00:00.000Z), so read them back with UTC
+      // getters: local getters shift the day back west of UTC.
       function dueLabel(due) {
         if (!due) return '';
         const d = new Date(due);
         if (Number.isNaN(d.getTime())) return '';
-        return (d.getMonth() + 1) + '月' + d.getDate() + '日';
+        return (d.getUTCMonth() + 1) + '月' + d.getUTCDate() + '日';
       }
 
       // Delete confirmation ("削除しますか？") state, keyed by task
@@ -983,9 +986,9 @@
         if (!due) return '';
         const d = new Date(due);
         if (Number.isNaN(d.getTime())) return '';
-        return d.getFullYear() + '-'
-          + String(d.getMonth() + 1).padStart(2, '0') + '-'
-          + String(d.getDate()).padStart(2, '0');
+        return d.getUTCFullYear() + '-'
+          + String(d.getUTCMonth() + 1).padStart(2, '0') + '-'
+          + String(d.getUTCDate()).padStart(2, '0');
       }
 
       function renderHierarchy(task, parent) {
